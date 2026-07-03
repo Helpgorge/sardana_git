@@ -472,6 +472,12 @@ class MercuryC862Controller(MotorController):
             )
         return params
 
+    def _configured_addresses(self):
+        return sorted(
+            address for address in self._axis_params
+            if 0 <= address <= 15
+        )
+
     def _check_range(self, params: Dict[str, object], name: str, value: int):
         low, high = params["ranges"][name]
         if not low <= value <= high:
@@ -561,20 +567,39 @@ class MercuryC862Controller(MotorController):
 
     def DeleteDevice(self, axis: int):
         self._log.info("Deleting Mercury C-862 axis %d", axis)
+        self._switch_off_all_motors_and_close("DeleteDevice")
+
+        self._target.clear()
+        self._axes.discard(axis)
+        self._init_done.clear()
+        self._cached_pos.pop(axis, None)
+        self._last_status.pop(axis, None)
+
+    def delete_device(self):
+        self._log.info("Deleting Mercury C-862 controller")
+        self._switch_off_all_motors_and_close("delete_device")
+
+    def _switch_off_all_motors_and_close(self, source: str):
         if self._is_connected():
             with self._lock:
                 try:
-                    axes = sorted(self._axes | self._init_done | {axis})
-                    for stop_axis in axes:
+                    addresses = self._configured_addresses()
+                    self._log.info(
+                        "Switching off Mercury C-862 addresses from %s: %s",
+                        source,
+                        addresses,
+                    )
+                    for address in addresses:
                         try:
-                            self._select_axis(stop_axis)
+                            self._net.select(address)
                             self._net.abort()
+                            time.sleep(0.1)
                             self._net.motor_off()
                             time.sleep(0.1)
                         except Exception as exc:
                             self._log.warning(
-                                "Could not stop axis %d while deleting: %s",
-                                stop_axis,
+                                "Could not switch off Mercury address %d while deleting: %s",
+                                address,
                                 exc,
                             )
                 finally:
@@ -582,12 +607,6 @@ class MercuryC862Controller(MotorController):
                         self._net.close()
                         self._net = None
                         self._connection_error = "serial connection closed by DeleteDevice"
-
-        self._target.clear()
-        self._axes.discard(axis)
-        self._init_done.clear()
-        self._cached_pos.pop(axis, None)
-        self._last_status.pop(axis, None)
 
     def StateOne(self, axis: int):
         if not self._is_connected():

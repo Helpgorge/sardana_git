@@ -60,28 +60,48 @@ def _read_serial_response(ser, timeout):
     return "\n".join(lines)
 
 
+def _dcs210_handshake(ser, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        response = ser.read_until(b"\r")
+        if response == b"OK\r":
+            return True
+        if not response:
+            return False
+    return False
+
+
+def _try_dcs210_handshake(ser, timeout, attempts=3):
+    time.sleep(0.2)
+    for _ in range(attempts):
+        ser.reset_input_buffer()
+        ser.reset_output_buffer()
+        ser.write(b"Hello\r")
+        ser.flush()
+        if _dcs210_handshake(ser, timeout):
+            return True
+        time.sleep(0.2)
+    return False
+
+
 def _probe_dcs210_port(device, baudrate, timeout):
-    for terminator in ("\r\n", "\r", "\n"):
-        ser = None
-        try:
-            ser = serial.Serial(
-                port=device,
-                baudrate=baudrate,
-                bytesize=8,
-                parity="N",
-                stopbits=1,
-                timeout=timeout,
-                write_timeout=timeout,
-            )
-            ser.reset_input_buffer()
-            ser.write(("SYSTEMINFO?" + terminator).encode())
-            ser.flush()
-            response = _read_serial_response(ser, timeout)
-            if "DCS210" in response.upper() or "ZOLIX" in response.upper():
-                return response
-        finally:
-            if ser is not None and ser.is_open:
-                ser.close()
+    ser = None
+    try:
+        ser = serial.Serial(
+            port=device,
+            baudrate=baudrate,
+            bytesize=8,
+            parity="N",
+            stopbits=1,
+            timeout=timeout,
+            write_timeout=timeout,
+        )
+        if not _try_dcs210_handshake(ser, timeout):
+            return None
+        return "Hello OK"
+    finally:
+        if ser is not None and ser.is_open:
+            ser.close()
     return None
 
 
@@ -150,7 +170,6 @@ class DCS210Controller(CounterTimerController):
 
     axis_attributes = {
         'Offset': {'type': float, 'access': ReadWrite},
-        'Timer': {'type': bool, 'access': ReadOnly},
     }
 
     def __init__(self, inst, props, *args, **kwargs):
@@ -167,7 +186,7 @@ class DCS210Controller(CounterTimerController):
         self._devices = set()
         self._counter_axis = self.CounterAxis if self.CounterAxis >= 0 else None
         self._timer_axis = self.TimerAxis if self.TimerAxis >= 0 else None
-        self._line_terminator = "\r\n"
+        self._line_terminator = "\r"
         self._serial_port = None
         self._connection_error = None
 
@@ -222,21 +241,14 @@ class DCS210Controller(CounterTimerController):
             self._log.info("Serial port closed")
 
     def _handshake(self):
-        """Establish communication and detect the line terminator accepted by DCS210."""
-        errors = []
-        for terminator in ("\r\n", "\r", "\n"):
-            for command in ("Hello", "HELLO", "hello"):
-                try:
-                    self._send_command(command, timeout=self.Timeout, terminator=terminator)
-                    self._line_terminator = terminator
-                    self._log.info(
-                        "DCS210 handshake succeeded with terminator %r",
-                        terminator
-                    )
-                    return
-                except Exception as exc:
-                    errors.append("%s/%r: %s" % (command, terminator, exc))
-        raise RuntimeError("DCS210 handshake failed: " + "; ".join(errors))
+        """Establish communication with strict Hello/OK handshake."""
+        if not self._is_connected():
+            raise RuntimeError("Serial port not available")
+        with self._lock:
+            if not _try_dcs210_handshake(self._serial, self.Timeout):
+                raise RuntimeError("DCS210 handshake failed")
+            self._line_terminator = "\r"
+            self._log.info("DCS210 handshake succeeded")
 
     def _send_command(self, command, timeout=None, terminator=None):
         """Отправка команды и получение ответа."""
@@ -471,8 +483,6 @@ class DCS210Controller(CounterTimerController):
     def GetExtraAttributePar(self, axis, name):
         if name == "Offset":
             return self._offsets.get(axis, 0.0)
-        elif name == "Timer":
-            return self._axis_role(axis) == "counter"
         return None
 
     def SetExtraAttributePar(self, axis, name, value):
