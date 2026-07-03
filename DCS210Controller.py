@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import serial
+from serial.tools import list_ports
 import time
 import threading
 import re
@@ -10,6 +11,103 @@ from sardana.pool.controller import CounterTimerController, DataAccess, DefaultV
 
 ReadOnly = DataAccess.ReadOnly
 ReadWrite = DataAccess.ReadWrite
+
+
+def _is_auto_port(port):
+    return str(port).strip().lower() in ("", "auto", "autodetect", "usb", "usb-auto")
+
+
+def _usb_serial_ports():
+    ports = []
+    for port in list_ports.comports():
+        device = port.device or ""
+        description = port.description or ""
+        hwid = port.hwid or ""
+        search_text = " ".join((device, description, hwid)).lower()
+        if "bluetooth" in search_text:
+            continue
+        if (
+            device.startswith("/dev/ttyUSB")
+            or device.startswith("/dev/ttyACM")
+            or "usb" in search_text
+        ):
+            ports.append(port)
+    return sorted(ports, key=lambda port: port.device or "")
+
+
+def _read_serial_response(ser, timeout):
+    lines = []
+    line = ""
+    start_wait = time.time()
+    while time.time() - start_wait < timeout:
+        raw = ser.read(1)
+        if not raw:
+            continue
+        char = raw.decode(errors="ignore")
+        if char in "\r\n":
+            text = line.strip()
+            line = ""
+            if not text:
+                continue
+            lines.append(text)
+            if text == "OK" or re.match(r"^E\d\d$", text):
+                break
+            continue
+        line += char
+
+    if line.strip():
+        lines.append(line.strip())
+    return "\n".join(lines)
+
+
+def _probe_dcs210_port(device, baudrate, timeout):
+    for terminator in ("\r\n", "\r", "\n"):
+        ser = None
+        try:
+            ser = serial.Serial(
+                port=device,
+                baudrate=baudrate,
+                bytesize=8,
+                parity="N",
+                stopbits=1,
+                timeout=timeout,
+                write_timeout=timeout,
+            )
+            ser.reset_input_buffer()
+            ser.write(("SYSTEMINFO?" + terminator).encode())
+            ser.flush()
+            response = _read_serial_response(ser, timeout)
+            if "DCS210" in response.upper() or "ZOLIX" in response.upper():
+                return response
+        finally:
+            if ser is not None and ser.is_open:
+                ser.close()
+    return None
+
+
+def _autodetect_dcs210_port(baudrate, timeout, log=None):
+    candidates = _usb_serial_ports()
+    if not candidates:
+        raise RuntimeError("No USB serial ports found for DCS210 autodetect")
+
+    errors = []
+    for port in candidates:
+        try:
+            if log is not None:
+                log.info("Probing DCS210 on %s (%s)", port.device, port.description)
+            response = _probe_dcs210_port(port.device, baudrate, timeout)
+            if response:
+                if log is not None:
+                    log.info("Detected DCS210 on %s: %s", port.device, response)
+                return port.device
+            errors.append("%s: no DCS210 response" % port.device)
+        except Exception as exc:
+            errors.append("%s: %s" % (port.device, exc))
+
+    raise RuntimeError(
+        "Could not autodetect DCS210 USB serial port. Tried: %s"
+        % "; ".join(errors)
+    )
 
 
 class DCS210Controller(CounterTimerController):
@@ -25,8 +123,8 @@ class DCS210Controller(CounterTimerController):
     ctrl_properties = {
         'SerialPort': {
             'type': str,
-            'description': 'Serial port',
-            DefaultValue: '/dev/ttyUSB0'
+            'description': 'Serial port, e.g. /dev/ttyUSB0, or auto for USB autodetect',
+            DefaultValue: 'auto'
         },
         'BaudRate': {
             'type': int,
@@ -75,6 +173,12 @@ class DCS210Controller(CounterTimerController):
         baud = self.BaudRate
         timeout = self.Timeout
         try:
+            if _is_auto_port(port):
+                port = _autodetect_dcs210_port(
+                    baudrate=baud,
+                    timeout=timeout,
+                    log=self._log,
+                )
             self._serial = serial.Serial(
                 port=port,
                 baudrate=baud,

@@ -7,6 +7,7 @@ import time
 from typing import Dict, Optional
 
 import serial
+from serial.tools import list_ports
 from sardana import State
 from sardana.pool.controller import DefaultValue, MotorController
 
@@ -171,6 +172,16 @@ class MercuryNetwork:
     def get_status(self) -> str:
         return self._execute("TS")
 
+    def probe(self, addresses=range(16)) -> Optional[int]:
+        for address in addresses:
+            try:
+                self.select(address)
+                if self.get_status().startswith("S:"):
+                    return address
+            except Exception:
+                pass
+        return None
+
     def get_status_dict(self) -> Dict[str, object]:
         raw = self.get_status()
         parts = raw.replace("S:", "").strip().split()
@@ -233,6 +244,67 @@ class MercuryNetwork:
             self.serial.close()
 
 
+def _is_auto_port(port: str) -> bool:
+    return str(port).strip().lower() in ("", "auto", "autodetect", "usb", "usb-auto")
+
+
+def _usb_serial_ports():
+    ports = []
+    for port in list_ports.comports():
+        device = port.device or ""
+        description = port.description or ""
+        hwid = port.hwid or ""
+        search_text = " ".join((device, description, hwid)).lower()
+        if "bluetooth" in search_text:
+            continue
+        if (
+            device.startswith("/dev/ttyUSB")
+            or device.startswith("/dev/ttyACM")
+            or "usb" in search_text
+        ):
+            ports.append(port)
+
+    return sorted(ports, key=lambda port: port.device or "")
+
+
+def _autodetect_mercury_port(baudrate: int, timeout: float, log=None) -> str:
+    candidates = _usb_serial_ports()
+    if not candidates:
+        raise MercuryC862Error("No USB serial ports found for Mercury C-862 autodetect")
+
+    errors = []
+    for port in candidates:
+        net = None
+        try:
+            if log is not None:
+                log.info("Probing Mercury C-862 on %s (%s)", port.device, port.description)
+            net = MercuryNetwork(
+                port=port.device,
+                baudrate=baudrate,
+                timeout=timeout,
+            )
+            address = net.probe()
+            if address is not None:
+                if log is not None:
+                    log.info(
+                        "Detected Mercury C-862 on %s, first responding address %d",
+                        port.device,
+                        address,
+                    )
+                return port.device
+            errors.append("%s: no Mercury response" % port.device)
+        except Exception as exc:
+            errors.append("%s: %s" % (port.device, exc))
+        finally:
+            if net is not None:
+                net.close()
+
+    raise MercuryC862Error(
+        "Could not autodetect Mercury C-862 USB serial port. Tried: %s"
+        % "; ".join(errors)
+    )
+
+
 class MercuryC862Controller(MotorController):
     """
     Sardana motor controller for PI Mercury C-862.
@@ -247,7 +319,8 @@ class MercuryC862Controller(MotorController):
     ctrl_properties = {
         "SerialPort": {
             "type": str,
-            "description": "Serial port, e.g. /dev/ttyUSB0",
+            "description": "Serial port, e.g. /dev/ttyUSB0, or auto for USB autodetect",
+            DefaultValue: "auto",
         },
         "BaudRate": {
             "type": int,
@@ -342,15 +415,35 @@ class MercuryC862Controller(MotorController):
             raise ValueError("MaxFollowingError must be in range 1..32766")
 
         self._lock = threading.RLock()
-        self._net = MercuryNetwork(
-            port=self.SerialPort,
-            baudrate=self.BaudRate,
-            timeout=self.Timeout,
-        )
+        self._net = None
+        self._serial_port = None
+        self._connection_error = None
         self._init_done = set()
+        self._axes = set()
         self._target = {}
         self._cached_pos = {}
         self._last_status = {}
+
+        port = self.SerialPort
+        try:
+            if _is_auto_port(port):
+                port = _autodetect_mercury_port(
+                    baudrate=self.BaudRate,
+                    timeout=self.Timeout,
+                    log=self._log,
+                )
+            self._net = MercuryNetwork(
+                port=port,
+                baudrate=self.BaudRate,
+                timeout=self.Timeout,
+            )
+            self._serial_port = port
+        except Exception as exc:
+            self._connection_error = str(exc)
+            self._log.warning("Mercury C-862 serial connection is unavailable: %s", exc)
+
+    def _is_connected(self) -> bool:
+        return self._net is not None
 
     def _address(self, axis: int) -> int:
         address = int(axis) + int(self.AddressOffset)
@@ -362,6 +455,11 @@ class MercuryC862Controller(MotorController):
         return address
 
     def _select_axis(self, axis: int):
+        if not self._is_connected():
+            raise MercuryC862Error(
+                "Mercury C-862 is disconnected: %s"
+                % (self._connection_error or "serial port not found")
+            )
         self._net.select(self._address(axis))
 
     def _params_for_axis(self, axis: int) -> Dict[str, object]:
@@ -384,6 +482,8 @@ class MercuryC862Controller(MotorController):
 
     def _init_axis(self, axis: int):
         if axis in self._init_done:
+            return
+        if not self._is_connected():
             return
 
         with self._lock:
@@ -438,6 +538,7 @@ class MercuryC862Controller(MotorController):
     def AddDevice(self, axis: int):
         address = self._address(axis)
         self._params_for_axis(axis)
+        self._axes.add(axis)
         self._log.info(
             "Adding Mercury C-862 axis %d at address %d", axis, address
         )
@@ -460,21 +561,40 @@ class MercuryC862Controller(MotorController):
 
     def DeleteDevice(self, axis: int):
         self._log.info("Deleting Mercury C-862 axis %d", axis)
-        if axis in self._init_done:
-            try:
-                with self._lock:
-                    self._select_axis(axis)
-                    self._net.abort()
-                    self._net.motor_off()
-            except Exception as exc:
-                self._log.warning("Could not stop axis %d while deleting: %s", axis, exc)
+        if self._is_connected():
+            with self._lock:
+                try:
+                    axes = sorted(self._axes | self._init_done | {axis})
+                    for stop_axis in axes:
+                        try:
+                            self._select_axis(stop_axis)
+                            self._net.abort()
+                            self._net.motor_off()
+                            time.sleep(0.1)
+                        except Exception as exc:
+                            self._log.warning(
+                                "Could not stop axis %d while deleting: %s",
+                                stop_axis,
+                                exc,
+                            )
+                finally:
+                    if self._net is not None:
+                        self._net.close()
+                        self._net = None
+                        self._connection_error = "serial connection closed by DeleteDevice"
 
-        self._target.pop(axis, None)
-        self._init_done.discard(axis)
+        self._target.clear()
+        self._axes.discard(axis)
+        self._init_done.clear()
         self._cached_pos.pop(axis, None)
         self._last_status.pop(axis, None)
 
     def StateOne(self, axis: int):
+        if not self._is_connected():
+            return State.Off, "Mercury C-862 is off: %s" % (
+                self._connection_error or "serial port not found"
+            )
+
         if axis not in self._init_done:
             try:
                 self._init_axis(axis)
@@ -509,6 +629,8 @@ class MercuryC862Controller(MotorController):
         return State.Moving, self._status_text("Moving to %s" % target, status)
 
     def ReadOne(self, axis: int):
+        if not self._is_connected():
+            return self._cached_pos.get(axis, 0.0)
         try:
             return self._read_position(axis)
         except Exception as exc:
@@ -516,6 +638,10 @@ class MercuryC862Controller(MotorController):
             raise
 
     def StartOne(self, axis: int, position: float):
+        if not self._is_connected():
+            raise MercuryC862Error(
+                "Cannot move Mercury C-862 axis %d: controller is off" % axis
+            )
         if axis not in self._init_done:
             self._init_axis(axis)
 
@@ -530,6 +656,9 @@ class MercuryC862Controller(MotorController):
         self._target[axis] = pos
 
     def StopOne(self, axis: int):
+        if not self._is_connected():
+            self._target.pop(axis, None)
+            return
         with self._lock:
             self._select_axis(axis)
             self._net.smooth_abort()
@@ -540,12 +669,19 @@ class MercuryC862Controller(MotorController):
         self._target.pop(axis, None)
 
     def AbortOne(self, axis: int):
+        if not self._is_connected():
+            self._target.pop(axis, None)
+            return
         with self._lock:
             self._select_axis(axis)
             self._net.abort()
         self._target.pop(axis, None)
 
     def set_param(self, axis: int, param: str, value: int):
+        if not self._is_connected():
+            raise MercuryC862Error(
+                "Cannot set Mercury C-862 parameter: controller is off"
+            )
         param = param.upper()
         if param not in ("DP", "DI", "DD", "DL", "SV", "SA", "SM"):
             raise ValueError(f"Unsupported param: {param}")
@@ -560,13 +696,4 @@ class MercuryC862Controller(MotorController):
             self._net._execute(f"{param}{value}", wait_response=False)
 
     def Close(self):
-        for axis in list(self._init_done):
-            try:
-                with self._lock:
-                    self._select_axis(axis)
-                    self._net.motor_off()
-                    time.sleep(0.1)
-            except Exception as exc:
-                self._log.warning("Could not switch off axis %d: %s", axis, exc)
-        if hasattr(self, "_net"):
-            self._net.close()
+        pass
