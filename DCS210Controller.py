@@ -168,6 +168,8 @@ class DCS210Controller(CounterTimerController):
         self._counter_axis = self.CounterAxis if self.CounterAxis >= 0 else None
         self._timer_axis = self.TimerAxis if self.TimerAxis >= 0 else None
         self._line_terminator = "\r\n"
+        self._serial_port = None
+        self._connection_error = None
 
         port = self.SerialPort
         baud = self.BaudRate
@@ -189,11 +191,21 @@ class DCS210Controller(CounterTimerController):
                 write_timeout=timeout
             )
             self._log.info("Serial port %s opened at %d baud", port, baud)
+            self._serial_port = port
         except Exception as e:
-            self._log.error("Cannot open port %s: %s", port, e)
-            raise
+            self._connection_error = str(e)
+            self._log.warning("DCS210 serial connection is unavailable: %s", e)
 
-        self._init_device()
+        if self._is_connected():
+            try:
+                self._init_device()
+            except Exception as e:
+                self._connection_error = str(e)
+                self._log.warning("DCS210 initialization failed: %s", e)
+                self.delete_device()
+
+    def _is_connected(self):
+        return self._serial is not None and self._serial.is_open
 
     def _init_device(self):
         """Отправка команд инициализации."""
@@ -228,7 +240,7 @@ class DCS210Controller(CounterTimerController):
 
     def _send_command(self, command, timeout=None, terminator=None):
         """Отправка команды и получение ответа."""
-        if not self._serial or not self._serial.is_open:
+        if not self._is_connected():
             raise RuntimeError("Serial port not available")
         if timeout is None:
             timeout = self.Timeout
@@ -320,7 +332,7 @@ class DCS210Controller(CounterTimerController):
 
     def _stop_acquisition(self):
         self._is_acquiring = False
-        if not self._serial or not self._serial.is_open:
+        if not self._is_connected():
             return
         try:
             self._serial.write(("Stop" + self._line_terminator).encode())
@@ -361,6 +373,8 @@ class DCS210Controller(CounterTimerController):
         return self._current_time
 
     def set_timer_par(self, axis, value):
+        if not self._is_connected():
+            raise RuntimeError("Cannot set DCS210 timer: device is off")
         self._set_samplingtime(float(value))
 
     # ---------- Sardana API ----------
@@ -380,8 +394,10 @@ class DCS210Controller(CounterTimerController):
         self._log.debug("DeleteDevice for axis %d", axis)
 
     def StateOne(self, axis):
-        if not self._serial or not self._serial.is_open:
-            return State.Fault, "Serial port not open"
+        if not self._is_connected():
+            return State.Off, "DCS210 is off: %s" % (
+                self._connection_error or "serial port not found"
+            )
         if self._acquisition_error is not None:
             return State.Fault, str(self._acquisition_error)
         if self._is_acquiring:
@@ -409,6 +425,8 @@ class DCS210Controller(CounterTimerController):
         """
         role = self._axis_role(axis)
         if role == "counter":
+            if not self._is_connected():
+                raise RuntimeError("Cannot load DCS210 counter: device is off")
             seconds = float(value)
             self._set_samplingtime(seconds)
             self._log.info("LoadOne: timer set to %.3f s", seconds)
@@ -417,6 +435,8 @@ class DCS210Controller(CounterTimerController):
         role = self._axis_role(axis)
         if role == "timer":
             return
+        if not self._is_connected():
+            raise RuntimeError("Cannot start DCS210 acquisition: device is off")
         if self._is_acquiring:
             raise RuntimeError("Acquisition already running")
         if self._acquisition_thread and self._acquisition_thread.is_alive():
@@ -443,6 +463,8 @@ class DCS210Controller(CounterTimerController):
 
     def PreStartOne(self, axis, value):
         if self._axis_role(axis) == "counter" and value is not None:
+            if not self._is_connected():
+                raise RuntimeError("Cannot prepare DCS210 acquisition: device is off")
             self._set_samplingtime(float(value))
         return True
 
