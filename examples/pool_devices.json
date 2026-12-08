@@ -1,0 +1,24 @@
+{
+  "pool": "pool/test/1",
+  "controllers": [
+    {
+      "type": "Motor", "library": "mercury_c862_ctrl.py", "klass": "MercuryC862Controller",
+      "name": "mercury_chain", "properties": {"Offline": true, "SerialPort": "UNCONFIGURED"}
+    },
+    {
+      "type": "Motor", "library": "smcd_z15_ctrl.py", "klass": "SMCDZ15Controller",
+      "name": "smcd_ctrl", "properties": {"Offline": true, "SerialPort": "UNCONFIGURED"}
+    },
+    {
+      "type": "CTExpChannel", "library": "DCS210Controller.py", "klass": "DCS210Controller",
+      "name": "photons_ctrl", "properties": {"Offline": true, "SerialPort": "UNCONFIGURED"}
+    }
+  ],
+  "elements": [
+    {"type": "Motor", "ctrl_name": "mercury_chain", "axis": 1, "name": "mercury_x", "full_name": "motor/mercury/1"},
+    {"type": "Motor", "ctrl_name": "mercury_chain", "axis": 2, "name": "mercury_y", "full_name": "motor/mercury/2"},
+    {"type": "Motor", "ctrl_name": "smcd_ctrl", "axis": 1, "name": "smcd_motor", "full_name": "motor/smcd/1"},
+    {"type": "CTExpChannel", "ctrl_name": "photons_ctrl", "axis": 1, "name": "photons", "full_name": "counter/dcs210/1"}
+  ],
+  "measurement_group": {"name": "photons_mg", "channels": ["photons"]}
+}
