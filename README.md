@@ -30,18 +30,21 @@ pySerial 3.5 на Linux. Автотесты выполняются без при
 
 ```bash
 cd /home/intell/sardana_git
-.venv/bin/python -m pytest -q
+/home/intell/.venvs/sardana-git/bin/python -B -m pytest -p no:cacheprovider -q
 ```
 
 Для создания такого тестового окружения на этой машине:
 
 ```bash
-/home/intell/miniforge3/envs/tango-sardana/bin/python -m venv --system-site-packages .venv
-.venv/bin/python -m pip install pyserial pytest
-.venv/bin/python -m pytest -q
+/home/intell/miniforge3/envs/tango-sardana/bin/python -m venv --system-site-packages /home/intell/.venvs/sardana-git
+/home/intell/.venvs/sardana-git/bin/python -m pip install pyserial pytest
+/home/intell/.venvs/sardana-git/bin/python -B -m pytest -p no:cacheprovider -q
 ```
 
-Тестовое `.venv` наследует установленную Sardana. pytest установлен в `.venv`.
+Тестовое окружение `/home/intell/.venvs/sardana-git` находится вне репозитория
+и наследует установленную Sardana. pytest установлен в этом окружении.
+Ключи `-B` и `-p no:cacheprovider` предотвращают создание Python- и pytest-кэшей
+при запуске тестов. Сгенерированные `.pyc` и локальные окружения в Git не хранятся.
 При регистрации устройств pySerial также установлен в рабочее окружение
 `tango-sardana`, а путь репозитория добавлен в `PoolPath`/`PythonPath`.
 PTY-тесты рассчитаны на Linux/другую POSIX-систему. Windows COM-порты кодом
