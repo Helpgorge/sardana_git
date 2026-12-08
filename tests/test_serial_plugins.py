@@ -33,6 +33,7 @@ class Emulator:
         self.statuses = {}
         self.selected = None
         self.settings = {}
+        self.hello_attempts = 0
         self.smcd_position = 0
         self._stop = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -101,6 +102,9 @@ class Emulator:
     def handle_dcs(self, cmd):
         self.records.append(cmd)
         if cmd == "Hello":
+            self.hello_attempts += 1
+            if self.hello_attempts <= self.options.get("drop_hello", 0):
+                return
             self.emit(b"OK\r\n")
         elif cmd == "SYSTEMINFO?":
             model = self.options.get("model", "DCS210PC")
@@ -599,5 +603,17 @@ def test_offline_registration_never_opens_or_probes_ports(monkeypatch, klass):
     try:
         ctrl.AddDevice(1)
         assert ctrl.StateOne(1)[0] == State.Off
+    finally:
+        ctrl.Close()
+
+
+def test_dcs_retries_hello_ignored_after_open(emulators):
+    emu = emulators('dcs', drop_hello=1)
+    ctrl = make_controller(DCS210Controller, emu.port)
+    try:
+        assert ctrl._is_connected(), ctrl._connection_error
+        assert emu.hello_attempts == 2
+        ctrl.AddDevice(1)
+        assert ctrl.StateOne(1)[0] == State.On
     finally:
         ctrl.Close()

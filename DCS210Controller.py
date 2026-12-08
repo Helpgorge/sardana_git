@@ -44,11 +44,26 @@ def _read_serial_response(ser, timeout, cancelled=None):
     raise TimeoutError(f"DCS210 response has no final OK: {lines!r}, {bytes(line)!r}")
 
 
-def _probe_dcs210_port(device, baudrate, timeout):
-    with open_serial(device, baudrate, timeout) as ser:
+def _hello(ser, timeout, attempts=3):
+    # The real FTDI-backed DCS210PC can ignore the first command just after open.
+    time.sleep(0.3)
+    last_error = None
+    for attempt in range(attempts):
         ser.reset_input_buffer()
         ser.write(b"Hello\r")
-        _read_serial_response(ser, timeout)
+        ser.flush()
+        try:
+            return _read_serial_response(ser, timeout)
+        except (TimeoutError, RuntimeError) as exc:
+            last_error = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.2)
+    raise RuntimeError(f"DCS210 handshake failed after {attempts} attempts: {last_error}")
+
+
+def _probe_dcs210_port(device, baudrate, timeout):
+    with open_serial(device, baudrate, timeout) as ser:
+        _hello(ser, timeout)
         ser.write(b"SYSTEMINFO?\r")
         info = _read_serial_response(ser, timeout)
         if not re.search(r"Zolix\s*,\s*DCS210PC\b", info, re.I):
@@ -147,7 +162,8 @@ class DCS210Controller(CounterTimerController):
             return _read_serial_response(self._serial, timeout or self.Timeout, cancelled)
 
     def _init_device(self):
-        self._send_command("Hello")
+        with self._lock:
+            _hello(self._serial, self.Timeout)
         self._identity = self._send_command("SYSTEMINFO?")
         if not re.search(r"Zolix\s*,\s*DCS210PC\b", self._identity, re.I):
             raise RuntimeError(f"Unexpected device identity: {self._identity}")
