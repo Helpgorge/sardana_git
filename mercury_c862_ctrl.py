@@ -12,6 +12,7 @@ import serial
 from sardana import State, DataAccess
 from sardana.pool.controller import DefaultValue, MotorController
 from serial_support import is_auto_port, serial_ports, open_serial, positive, integer
+from serial_support import stable_serial_port, serial_port_identity, serial_port_replaced
 
 
 class MercuryC862Error(Exception):
@@ -23,21 +24,73 @@ class MercuryNetwork:
         chr(ord("A") + i) for i in range(6)
     ]
 
-    def __init__(self, port: str, baudrate: int = 9600, timeout: float = 1.0):
+    def __init__(self, port: str, baudrate: int = 9600, timeout: float = 1.0,
+                 reconnect_interval=2.0, allow_missing=False):
         self.timeout = positive(timeout, "Timeout")
-        self.serial = open_serial(port, baudrate, timeout)
+        self.port = stable_serial_port(port)
+        self.baudrate = baudrate
+        self.reconnect_interval = positive(reconnect_interval, 'ReconnectInterval')
+        self.serial = None
+        self._identity = None
+        self._next_attempt = 0.0
+        self._opened_once = False
+        self._closed = False
+        self.generation = 0
+        self.last_error = None
         self._current_address: Optional[int] = None
+        try:
+            self._ensure_connection()
+        except (OSError, serial.SerialException, MercuryC862Error):
+            if not allow_missing:
+                raise
+
+    def _lost_connection(self, error):
+        self.last_error = str(error)
+        if self.serial is not None:
+            try:
+                self.serial.close()
+            except OSError:
+                pass
+        self.serial = None
+        self._current_address = None
+
+    def _ensure_connection(self):
+        if self._closed:
+            raise MercuryC862Error('Mercury connection was intentionally closed')
+        if self.serial is not None and (not self.serial.is_open or
+                serial_port_replaced(self.port, self._identity)):
+            self._lost_connection('Serial device disappeared or by-id target changed')
+        if self.serial is not None:
+            return
+        if time.monotonic() < self._next_attempt:
+            raise MercuryC862Error(f'Waiting to reconnect {self.port}: {self.last_error}')
+        self._next_attempt = time.monotonic() + self.reconnect_interval
+        try:
+            self.serial = open_serial(self.port, self.baudrate, self.timeout)
+            self._identity = serial_port_identity(self.port)
+            if self._opened_once:
+                self.generation += 1
+            self._opened_once = True
+            self.last_error = None
+        except (OSError, serial.SerialException) as exc:
+            self._lost_connection(exc)
+            raise
 
     def select(self, address: int):
         if not 0 <= address <= 15:
             raise ValueError("Address must be 0..15")
-        addr_char = self.ADDR_CHARS[address]
-        self.serial.write(b"\x01" + addr_char.encode())
-        self.serial.flush()
-        time.sleep(0.02)
-        self._current_address = address
-        # Only the selected board is configured. Never broadcast initialization.
-        self._send_raw("EF")
+        self._ensure_connection()
+        try:
+            addr_char = self.ADDR_CHARS[address]
+            self.serial.write(b"\x01" + addr_char.encode())
+            self.serial.flush()
+            time.sleep(0.02)
+            self._current_address = address
+            # Only communication settings are restored, never PID or motion.
+            self._send_raw("EF")
+        except (OSError, serial.SerialException) as exc:
+            self._lost_connection(exc)
+            raise
 
     def _send_raw(self, command: str):
         if not command.endswith("\r"):
@@ -87,12 +140,17 @@ class MercuryNetwork:
     def _execute(self, cmd: str, wait_response: bool = True) -> Optional[str]:
         if self._current_address is None:
             raise MercuryC862Error("No controller selected. Call select() first.")
-        if wait_response:
-            self.serial.reset_input_buffer()
-        self._send_raw(cmd)
-        if wait_response:
-            return self._read_response()
-        return None
+        try:
+            if wait_response:
+                self.serial.reset_input_buffer()
+            self._send_raw(cmd)
+            if wait_response:
+                return self._read_response()
+            return None
+        except (OSError, serial.SerialException) as exc:
+            # A partially sent command may already have executed. Never replay it.
+            self._lost_connection(exc)
+            raise
 
     def brake_off(self):
         self._execute("BF", wait_response=False)
@@ -236,8 +294,8 @@ class MercuryNetwork:
         self.motor_on()
 
     def close(self):
-        if self.serial and self.serial.is_open:
-            self.serial.close()
+        self._closed = True
+        self._lost_connection('Connection intentionally closed')
 
 
 _is_auto_port = is_auto_port
@@ -291,6 +349,8 @@ class MercuryC862Controller(MotorController):
                        "description": "COM3, /dev/ttyS0, /dev/ttyUSB0 or auto"},
         "BaudRate": {"type": int, DefaultValue: 9600},
         "Timeout": {"type": float, DefaultValue: 1.0},
+        "ReconnectInterval": {"type": float, DefaultValue: 2.0,
+                              "description": "Minimum seconds between failed COM reopen attempts"},
         "Offline": {"type": bool, DefaultValue: False,
                     "description": "Register disconnected hardware without opening or probing serial ports"},
         "AddressOffset": {"type": int, DefaultValue: -1},
@@ -313,6 +373,7 @@ class MercuryC862Controller(MotorController):
         "MaxFollowingError": {"type": int, "access": DataAccess.ReadWrite},
         "AccelerationCounts": {"type": int, "access": DataAccess.ReadWrite},
         "Initialized": {"type": bool, "access": DataAccess.ReadOnly},
+        "RecoveryRequired": {"type": bool, "access": DataAccess.ReadOnly},
     }
     PARAM_ATTRIBUTES = {
         "proportionalgain": "DP", "integralgain": "DI", "derivativegain": "DD",
@@ -328,6 +389,7 @@ class MercuryC862Controller(MotorController):
     def __init__(self, inst, props, *args, **kwargs):
         super().__init__(inst, props, *args, **kwargs)
         positive(self.Timeout, "Timeout")
+        positive(self.ReconnectInterval, "ReconnectInterval")
         integer(self.MaxFollowingError, 1, 32766, "MaxFollowingError")
         self._axis_config = {}
         if self.AxisConfigFile:
@@ -355,6 +417,8 @@ class MercuryC862Controller(MotorController):
         self._position_offsets = {}
         self._target = {}
         self._last_status = {}
+        self._generation = 0
+        self._recovery_axes = set()
         if self.Offline:
             self._connection_error = "Offline mode; configure SerialPort and set Offline=False before connecting"
             return
@@ -362,8 +426,9 @@ class MercuryC862Controller(MotorController):
         try:
             if _is_auto_port(port):
                 port = _autodetect_mercury_port(self.BaudRate, self.Timeout, self._log)
-            self._net = MercuryNetwork(port, self.BaudRate, self.Timeout)
-            self._serial_port = port
+            self._net = MercuryNetwork(port, self.BaudRate, self.Timeout,
+                                       self.ReconnectInterval, allow_missing=True)
+            self._serial_port = self._net.port
         except (OSError, serial.SerialException, MercuryC862Error) as exc:
             self._connection_error = str(exc)
             self._log.warning("Mercury unavailable: %s", exc)
@@ -397,7 +462,8 @@ class MercuryC862Controller(MotorController):
         return minimum, maximum
 
     def _is_connected(self):
-        return self._net is not None and self._net.serial.is_open
+        # A temporarily absent serial handle is recovered at the next read/select.
+        return self._net is not None and not self._net._closed
 
     def _select_axis(self, axis):
         if axis not in self._axes:
@@ -405,6 +471,12 @@ class MercuryC862Controller(MotorController):
         if not self._is_connected():
             raise MercuryC862Error(f"Mercury disconnected: {self._connection_error}")
         self._net.select(self._address(axis))
+        if self._net.generation != self._generation:
+            self._generation = self._net.generation
+            self._init_done.clear()
+            self._target.clear()
+            self._recovery_axes.update(self._axes)
+            self._log.warning('Mercury USB connection restored; inspect positions and acknowledge each axis')
 
     def AddDevice(self, axis):
         address = self._address(axis)
@@ -443,6 +515,7 @@ class MercuryC862Controller(MotorController):
             self._net.abort()
             self._net.motor_on()
             self._init_done.add(axis)
+            self._recovery_axes.discard(axis)
 
     def _read_status(self, axis):
         with self._lock:
@@ -460,6 +533,8 @@ class MercuryC862Controller(MotorController):
                 return State.Fault, f"Invalid status: {status}", 0
             limits = (self.UpperLimitSwitch if status["positive_limit"] else 0)
             limits |= self.LowerLimitSwitch if status["negative_limit"] else 0
+            if axis in self._recovery_axes:
+                return State.Fault, "COM restored; inspect position, then send2ctrl <controller> acknowledge <axis>", limits
             if status["excessive_error"] or (status["error_code"] and self.FaultOnErrorCode):
                 return State.Fault, f"Mercury fault: {status['raw']}", limits
             if status["limit_exceeded"]:
@@ -488,6 +563,8 @@ class MercuryC862Controller(MotorController):
         self.PreStartOne(axis, position)
         with self._lock:
             self._select_axis(axis)
+            if axis in self._recovery_axes:
+                raise MercuryC862Error('COM restored: inspect position and acknowledge this axis before a new move')
             status = self._net.get_status_dict()
             if status.get("error") or not status["servo_enabled"]:
                 raise MercuryC862Error("Servo unavailable: initialize this axis explicitly")
@@ -511,7 +588,10 @@ class MercuryC862Controller(MotorController):
 
     def DeleteDevice(self, axis):
         # Deleting one motor must not shut down the entire daisy chain.
-        if axis in self._axes and self._is_connected():
+        usable = (self._net is not None and self._net.serial is not None
+                  and self._net.serial.is_open
+                  and not serial_port_replaced(self._net.port, self._net._identity))
+        if axis in self._axes and usable:
             with self._lock:
                 self._select_axis(axis)
                 self._net.abort()
@@ -522,12 +602,16 @@ class MercuryC862Controller(MotorController):
         self._params.pop(axis, None)
         self._scale.pop(axis, None)
         self._position_offsets.pop(axis, None)
+        self._recovery_axes.discard(axis)
 
     def Close(self):
         with self._lock:
             if self._net is not None:
                 try:
-                    for axis in sorted(self._axes):
+                    # Shutdown must never reopen a disappeared/replaced USB device.
+                    usable = (self._net.serial is not None and self._net.serial.is_open
+                              and not serial_port_replaced(self._net.port, self._net._identity))
+                    for axis in sorted(self._axes) if usable else ():
                         try:
                             self._select_axis(axis)
                             self._net.abort()
@@ -557,6 +641,8 @@ class MercuryC862Controller(MotorController):
             return self._address(axis)
         if name == "initialized":
             return axis in self._init_done
+        if name == "recoveryrequired":
+            return axis in self._recovery_axes
         return self._params[axis][self.PARAM_ATTRIBUTES[name]]
 
     def SetAxisExtraPar(self, axis, name, value):
@@ -602,10 +688,18 @@ class MercuryC862Controller(MotorController):
             self._position_offsets[axis] = position - self._net.get_position() / self._scale[axis]
 
     def SendToCtrl(self, command):
-        """Pool SendToController: initialize <Sardana axis>."""
+        """Explicit initialization, or acknowledgement without changing motor settings."""
         words = command.split()
-        if len(words) != 2 or words[0].lower() != "initialize":
-            raise ValueError("Supported command: initialize <axis>")
+        if len(words) != 2 or words[0].lower() not in ("initialize", "acknowledge"):
+            raise ValueError("Supported commands: initialize <axis>, acknowledge <axis>")
         axis = int(words[1])
+        if words[0].lower() == 'acknowledge':
+            with self._lock:
+                self._select_axis(axis)
+                status = self._net.get_status_dict()
+                if status.get('error') or not status.get('trajectory_complete'):
+                    raise MercuryC862Error('Cannot acknowledge an invalid status or a moving motor')
+                self._recovery_axes.discard(axis)
+            return f'Connection recovery acknowledged for axis {axis}; motor parameters unchanged'
         self._init_axis(axis)
         return f"Initialized axis {axis} at Mercury address {self._address(axis)}"

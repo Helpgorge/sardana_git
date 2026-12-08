@@ -2,6 +2,7 @@
 import math
 import os
 import time
+from pathlib import Path
 
 import serial
 from serial.tools import list_ports
@@ -42,6 +43,33 @@ def open_serial(port, baudrate, timeout):
         xonxoff=False, rtscts=False, dsrdtr=False,
         **({"exclusive": True} if os.name == "posix" else {}),
     )
+
+
+def stable_serial_port(port):
+    """Pin an enumerated ttyUSB name to its by-id symlink when available."""
+    port = str(port)
+    if os.name == "posix" and port.startswith("/dev/tty"):
+        directory = Path('/dev/serial/by-id')
+        if directory.is_dir():
+            for candidate in sorted(directory.iterdir()):
+                if os.path.realpath(candidate) == os.path.realpath(port):
+                    return str(candidate)
+    return port
+
+
+def serial_port_identity(port):
+    """Identity of the symlink TARGET, not its path (USB0 may become USB2)."""
+    if os.name != 'posix':
+        return None
+    try:
+        stat = os.stat(port)
+    except OSError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_rdev
+
+
+def serial_port_replaced(port, previous_identity):
+    return previous_identity is not None and serial_port_identity(port) != previous_identity
 
 
 def read_exact(ser, size, deadline):

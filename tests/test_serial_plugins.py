@@ -107,8 +107,11 @@ class Emulator:
                 return
             self.emit(b"OK\r\n")
         elif cmd == "SYSTEMINFO?":
+            if self.options.get('drop_systeminfo'):
+                return
             model = self.options.get("model", "DCS210PC")
-            self.emit(f"SYSTEMINFO? Zolix,{model},051017,20051018,V1.0\rOK\r".encode())
+            number = self.options.get('serial_number', '051017')
+            self.emit(f"SYSTEMINFO? Zolix,{model},{number},20051018,V1.0\rOK\r".encode())
         elif cmd == "DATA_COUNT?":
             if not self.options.get("hold"):
                 self.emit(self.options.get("count_reply", b"DATA_COUNT 123456789\rOK\r"))
@@ -617,3 +620,304 @@ def test_dcs_retries_hello_ignored_after_open(emulators):
         assert ctrl.StateOne(1)[0] == State.On
     finally:
         ctrl.Close()
+
+
+def test_mercury_by_id_retargets_new_tty_without_replaying_motion(emulators, tmp_path):
+    """Exactly the observed USB0 -> USB2 scenario: same symlink, new tty target."""
+    first, second = emulators('mercury'), emulators('mercury')
+    link = tmp_path / 'usb-mercury-by-id'
+    link.symlink_to(first.port)
+    ctrl = make_controller(MercuryC862Controller, str(link), ReconnectInterval=0.01)
+    try:
+        ctrl.AddDevice(1)
+        ctrl.AddDevice(6)
+        ctrl.StartOne(1, 555)
+        assert ctrl.ReadOne(1) == 555
+        second.positions[0] = 555
+        link.unlink()
+        link.symlink_to(second.port)
+        assert ctrl.StateOne(1)[0] == State.Fault
+        assert ctrl.ReadOne(1) == 555
+        assert ctrl.ReadOne(6) == -200
+        assert ctrl.GetAxisExtraPar(1, 'RecoveryRequired')
+        assert ctrl.GetAxisExtraPar(6, 'RecoveryRequired')
+        assert not ctrl._target
+        assert all(cmd in ('EF', 'TS', 'TP') for _, cmd in second.records)
+        with pytest.raises(MercuryC862Error, match='acknowledge'):
+            ctrl.StartOne(1, 556)
+        ctrl.SendToCtrl('acknowledge 1')
+        assert ctrl.StateOne(1)[0] == State.On
+        assert ctrl.StateOne(6)[0] == State.Fault
+        assert all(cmd in ('EF', 'TS', 'TP') for _, cmd in second.records)
+    finally:
+        ctrl.Close()
+
+
+def test_mercury_missing_port_reopen_attempts_are_throttled(emulators, tmp_path, monkeypatch):
+    emu = emulators('mercury')
+    link = tmp_path / 'by-id'
+    link.symlink_to(emu.port)
+    ctrl = make_controller(MercuryC862Controller, str(link), ReconnectInterval=5)
+    ctrl.AddDevice(1)
+    calls = []
+    namespace = ctrl._net._ensure_connection.__func__.__globals__
+    original = namespace['open_serial']
+    def counted(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setitem(namespace, 'open_serial', counted)
+    try:
+        link.unlink()
+        ctrl._net._next_attempt = 0
+        for _ in range(5):
+            assert ctrl.StateOne(1)[0] == State.Fault
+        assert calls == [str(link)]
+        ctrl.Close()
+        # Closing, or reads after an intentional close, never reopen the port.
+        assert ctrl.StateOne(1)[0] == State.Off
+        assert calls == [str(link)]
+    finally:
+        ctrl.Close()
+
+
+def test_mercury_can_start_without_usb_then_connect_on_poll(emulators, tmp_path):
+    emu = emulators('mercury')
+    link = tmp_path / 'initially-absent-by-id'
+    ctrl = make_controller(MercuryC862Controller, str(link), ReconnectInterval=0.01)
+    try:
+        ctrl.AddDevice(1)
+        assert ctrl.StateOne(1)[0] == State.Fault
+        link.symlink_to(emu.port)
+        wait_until(lambda: ctrl.StateOne(1)[0] == State.On)
+        assert ctrl.ReadOne(1) == 100
+        assert all(cmd in ('EF', 'TS', 'TP') for _, cmd in emu.records)
+    finally:
+        ctrl.Close()
+
+
+def test_mercury_io_error_drops_old_handle_and_does_not_replay_write(emulators, monkeypatch):
+    import errno
+    emu = emulators('mercury')
+    ctrl = make_controller(MercuryC862Controller, emu.port, ReconnectInterval=0.01)
+    try:
+        ctrl.AddDevice(1)
+        old_serial = ctrl._net.serial
+        original = ctrl._net._send_raw
+        def uncertain_write(command):
+            original(command)
+            if command.startswith('MA'):
+                raise OSError(errno.EIO, 'Input/output error after write')
+        monkeypatch.setattr(ctrl._net, '_send_raw', uncertain_write)
+        with pytest.raises(OSError):
+            ctrl.StartOne(1, 999)
+        assert not old_serial.is_open
+        assert ctrl._net.serial is None
+        monkeypatch.setattr(ctrl._net, '_send_raw', original)
+        wait_until(lambda: ctrl.StateOne(1)[0] == State.Fault and ctrl._net.serial is not None)
+        assert ctrl.ReadOne(1) == 999
+        assert emu.records.count((0, 'MA999')) == 1
+        assert ctrl.GetAxisExtraPar(1, 'RecoveryRequired')
+    finally:
+        ctrl.Close()
+
+
+def test_dcs_idle_usb_replacement_recovers_without_counting(emulators, tmp_path):
+    first = emulators('dcs')
+    second = emulators('dcs', count_reply=b'DATA_COUNT 42\rOK\r')
+    link = tmp_path / 'usb-dcs-by-id'
+    link.symlink_to(first.port)
+    ctrl = make_controller(DCS210Controller, str(link), ReconnectInterval=0.01)
+    try:
+        ctrl.AddDevice(1)
+        ctrl.LoadOne(1, 0.007)
+        start_dcs(ctrl)
+        wait_until(lambda: not ctrl._is_acquiring)
+        assert ctrl.ReadOne(1) == 123456789
+        old_serial = ctrl._serial
+        link.unlink()
+        link.symlink_to(second.port)
+        assert ctrl.StateOne(1)[0] == State.On
+        assert not old_serial.is_open
+        assert 'DATA_COUNT?' not in second.records
+        assert 'Stop' in second.records
+        assert second.settings['COUNT_SAMPLINGTIME'] == '7000'
+        with pytest.raises(RuntimeError, match='No completed'):
+            ctrl.ReadOne(1)
+        start_dcs(ctrl)
+        wait_until(lambda: not ctrl._is_acquiring)
+        assert ctrl.ReadOne(1) == 42
+    finally:
+        ctrl.Close()
+
+
+def test_dcs_usb_loss_during_count_does_not_restart_or_publish_old_data(emulators, tmp_path):
+    first, second = emulators('dcs', hold=True), emulators('dcs')
+    link = tmp_path / 'by-id'
+    link.symlink_to(first.port)
+    ctrl = make_controller(DCS210Controller, str(link), ReconnectInterval=0.01)
+    try:
+        ctrl.AddDevice(1)
+        ctrl.LoadOne(1, 100)
+        start_dcs(ctrl)
+        wait_until(lambda: 'DATA_COUNT?' in first.records)
+        link.unlink()
+        link.symlink_to(second.port)
+        assert ctrl.StateOne(1)[0] == State.Fault
+        wait_until(lambda: not ctrl._acquisition_thread.is_alive())
+        # Reconnect transport, keep the interrupted measurement visibly failed.
+        assert ctrl.StateOne(1)[0] == State.Fault
+        assert ctrl._is_connected()
+        assert ctrl.GetAxisExtraPar(1, 'RecoveryRequired')
+        assert 'DATA_COUNT?' not in second.records
+        with pytest.raises(RuntimeError):
+            ctrl.ReadOne(1)
+        ctrl.SendToCtrl('acknowledge')
+        assert ctrl.StateOne(1)[0] == State.On
+        assert 'DATA_COUNT?' not in second.records
+        ctrl.LoadOne(1, 0.001)
+        start_dcs(ctrl)
+        wait_until(lambda: not ctrl._is_acquiring)
+        assert ctrl.ReadOne(1) == 123456789
+    finally:
+        ctrl.Close()
+
+
+def test_dcs_reconnect_rejects_different_detector(emulators, tmp_path):
+    first = emulators('dcs')
+    second = emulators('dcs', serial_number='OTHER')
+    link = tmp_path / 'by-id'
+    link.symlink_to(first.port)
+    ctrl = make_controller(DCS210Controller, str(link), ReconnectInterval=0.01)
+    try:
+        ctrl.AddDevice(1)
+        link.unlink()
+        link.symlink_to(second.port)
+        assert ctrl.StateOne(1)[0] == State.Fault
+        assert not ctrl._is_connected()
+        assert 'Different DCS210PC' in ctrl._connection_error
+        assert second.records == ['Hello', 'SYSTEMINFO?']
+    finally:
+        ctrl.Close()
+
+
+def test_dcs_missing_at_start_and_later_appears(emulators, tmp_path):
+    emu = emulators('dcs')
+    link = tmp_path / 'missing-by-id'
+    ctrl = make_controller(DCS210Controller, str(link), ReconnectInterval=0.01)
+    try:
+        ctrl.AddDevice(1)
+        assert ctrl.StateOne(1)[0] == State.Fault
+        link.symlink_to(emu.port)
+        wait_until(lambda: ctrl.StateOne(1)[0] == State.On)
+    finally:
+        ctrl.Close()
+
+
+def test_dcs_idle_heartbeat_detects_unresponsive_device(emulators):
+    emu = emulators('dcs')
+    ctrl = make_controller(DCS210Controller, emu.port, ReconnectInterval=0.01)
+    try:
+        ctrl.AddDevice(1)
+        emu.options['drop_systeminfo'] = True
+        ctrl._next_health_check = 0
+        old_serial = ctrl._serial
+        assert ctrl.StateOne(1)[0] == State.Fault
+        assert not old_serial.is_open
+        assert not ctrl._is_connected()
+        assert 'DATA_COUNT?' not in emu.records
+    finally:
+        ctrl.Close()
+
+
+def test_dcs_intentional_close_never_reconnects(emulators, monkeypatch):
+    emu = emulators('dcs')
+    ctrl = make_controller(DCS210Controller, emu.port)
+    ctrl.AddDevice(1)
+    ctrl.Close()
+    namespace = ctrl._ensure_connection.__func__.__globals__
+    def forbidden(*args, **kwargs):
+        pytest.fail('Intentional close must not reconnect')
+    monkeypatch.setitem(namespace, 'open_serial', forbidden)
+    assert ctrl.StateOne(1)[0] == State.Off
+    ctrl.Close()
+
+
+def test_mercury_can_delete_axis_while_usb_absent_without_reopening(emulators, tmp_path, monkeypatch):
+    emu = emulators('mercury')
+    link = tmp_path / 'by-id'
+    link.symlink_to(emu.port)
+    ctrl = make_controller(MercuryC862Controller, str(link))
+    ctrl.AddDevice(1)
+    link.unlink()
+    namespace = ctrl._net._ensure_connection.__func__.__globals__
+    def forbidden(*args, **kwargs):
+        pytest.fail('Deletion must not reconnect')
+    monkeypatch.setitem(namespace, 'open_serial', forbidden)
+    ctrl.DeleteDevice(1)
+    assert 1 not in ctrl._axes
+    ctrl.Close()
+
+
+def test_dcs_reopen_failures_are_throttled(emulators, tmp_path, monkeypatch):
+    emu = emulators('dcs')
+    link = tmp_path / 'by-id'
+    link.symlink_to(emu.port)
+    ctrl = make_controller(DCS210Controller, str(link), ReconnectInterval=5)
+    ctrl.AddDevice(1)
+    calls = []
+    namespace = ctrl._ensure_connection.__func__.__globals__
+    original = namespace['open_serial']
+    def counted(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setitem(namespace, 'open_serial', counted)
+    try:
+        link.unlink()
+        ctrl._next_reconnect = 0
+        for _ in range(5):
+            assert ctrl.StateOne(1)[0] == State.Fault
+        assert calls == [str(link)]
+    finally:
+        ctrl.Close()
+
+
+def test_sardana_counter_group_recovers_after_usb_error_without_pool_restart(emulators, tmp_path):
+    from pathlib import Path
+    from sardana.pool.test import (
+        FakePool, createPoolController, createPoolCounterTimer,
+        createPoolMeasurementGroup, dummyPoolCTCtrlConf01,
+        dummyCounterTimerConf01, dummyMeasurementGroupConf01,
+    )
+    first, second = emulators('dcs', hold=True), emulators('dcs')
+    link = tmp_path / 'by-id'
+    link.symlink_to(first.port)
+    pool = FakePool(poolpath=[str(Path(__file__).resolve().parents[1])])
+    config = dict(dummyPoolCTCtrlConf01, library='DCS210Controller.py', klass='DCS210Controller',
+                  properties={'SerialPort': str(link), 'Timeout': 0.2, 'ReconnectInterval': 0.01})
+    pc = createPoolController(pool, config)
+    try:
+        counter = createPoolCounterTimer(pool, pc, dict(dummyCounterTimerConf01, name='photons'))
+        pool.add_element(pc)
+        pool.add_element(counter)
+        mg = createPoolMeasurementGroup(pool, dummyMeasurementGroupConf01)
+        pool.add_element(mg)
+        mg.integration_time = 0.01
+        mg.prepare()
+        mg.start_acquisition()
+        wait_until(lambda: 'DATA_COUNT?' in first.records)
+        link.unlink()
+        link.symlink_to(second.port)
+        wait_until(lambda: not mg.acquisition.is_running(), seconds=5)
+        wait_until(lambda: not pc.ctrl._acquisition_thread.is_alive())
+        assert pc.ctrl.StateOne(1)[0] == State.Fault
+        assert pc.ctrl._is_connected()
+        assert 'DATA_COUNT?' not in second.records
+        pc.ctrl.SendToCtrl('acknowledge')
+        mg.prepare()
+        mg.start_acquisition()
+        wait_until(lambda: not mg.acquisition.is_running(), seconds=5)
+        assert counter.value.value == 123456789
+        assert second.records.count('DATA_COUNT?') == 1
+    finally:
+        pc.ctrl.Close()
+        pool.cleanup()

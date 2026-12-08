@@ -9,6 +9,7 @@ import serial
 from sardana import State, DataAccess
 from sardana.pool.controller import CounterTimerController, DefaultValue
 from serial_support import is_auto_port, serial_ports, open_serial, positive, integer
+from serial_support import stable_serial_port, serial_port_identity, serial_port_replaced
 
 
 class AcquisitionCancelled(Exception):
@@ -95,16 +96,22 @@ class DCS210Controller(CounterTimerController):
         "SerialPort": {"type": str, DefaultValue: "auto"},
         "BaudRate": {"type": int, DefaultValue: 9600},
         "Timeout": {"type": float, DefaultValue: 2.0},
+        "ReconnectInterval": {"type": float, DefaultValue: 2.0,
+                              "description": "COM reopen and idle identity-check interval in seconds"},
         "Offline": {"type": bool, DefaultValue: False,
                     "description": "Register disconnected hardware without serial I/O"},
         "CounterAxis": {"type": int, DefaultValue: 1},
         "TimerAxis": {"type": int, DefaultValue: -1},
     }
-    axis_attributes = {"Offset": {"type": float, "access": DataAccess.ReadWrite}}
+    axis_attributes = {
+        "Offset": {"type": float, "access": DataAccess.ReadWrite},
+        "RecoveryRequired": {"type": bool, "access": DataAccess.ReadOnly},
+    }
 
     def __init__(self, inst, props, *args, **kwargs):
         super().__init__(inst, props, *args, **kwargs)
         positive(self.Timeout, "Timeout")
+        positive(self.ReconnectInterval, "ReconnectInterval")
         self._counter_axis = self.CounterAxis if self.CounterAxis >= 0 else None
         self._timer_axis = self.TimerAxis if self.TimerAxis >= 0 else None
         if self._counter_axis is not None and self._counter_axis == self._timer_axis:
@@ -129,6 +136,12 @@ class DCS210Controller(CounterTimerController):
         self._devices = set()
         self._pending = set()
         self._identity = None
+        self._expected_serial_number = None
+        self._port_identity = None
+        self._next_reconnect = 0.0
+        self._next_health_check = 0.0
+        self._closed = False
+        self._ever_connected = False
         if self.Offline:
             self._connection_error = "Offline mode; configure SerialPort and set Offline=False before connecting"
             return
@@ -136,17 +149,70 @@ class DCS210Controller(CounterTimerController):
         try:
             if is_auto_port(port):
                 port = _autodetect_dcs210_port(self.BaudRate, self.Timeout, self._log)
-            self._serial = open_serial(port, self.BaudRate, self.Timeout)
-            self._serial_port = port
-            self._init_device()
+            self._serial_port = stable_serial_port(port)
+            self._connect()
         except (OSError, serial.SerialException, RuntimeError, TimeoutError) as exc:
-            self._connection_error = str(exc)
-            if self._serial is not None:
-                self._serial.close()
+            self._disconnect(exc)
             self._log.warning("DCS210PC unavailable: %s", exc)
 
     def _is_connected(self):
         return self._serial is not None and self._serial.is_open
+
+    def _disconnect(self, error):
+        self._connection_error = str(error)
+        self._last_value = None
+        if self._serial is not None:
+            try:
+                self._serial.close()
+            except OSError:
+                pass
+        self._serial = None
+
+    def _check_identity(self, info):
+        match = re.search(r"Zolix\s*,\s*DCS210PC\s*,\s*([^,\s]+)", info, re.I)
+        if not match:
+            raise RuntimeError(f"Unexpected device identity: {info}")
+        number = match.group(1)
+        if self._expected_serial_number is not None and number != self._expected_serial_number:
+            raise RuntimeError(f"Different DCS210PC connected: {number}; expected {self._expected_serial_number}")
+        self._expected_serial_number = number
+
+    def _connect(self):
+        self._next_reconnect = time.monotonic() + self.ReconnectInterval
+        self._last_value = None
+        self._serial = open_serial(self._serial_port, self.BaudRate, self.Timeout)
+        self._port_identity = serial_port_identity(self._serial_port)
+        self._init_device(reconnecting=self._ever_connected)
+        self._ever_connected = True
+        self._connection_error = None
+        self._next_health_check = time.monotonic() + self.ReconnectInterval
+
+    def _ensure_connection(self, check_health=False):
+        if self.Offline or self._closed:
+            return False
+        # Never take ownership of the acquisition reader's serial connection.
+        if self._acquisition_thread and self._acquisition_thread.is_alive():
+            return self._is_connected()
+        with self._lock:
+            if self._is_connected() and serial_port_replaced(self._serial_port, self._port_identity):
+                self._disconnect('Serial device disappeared or by-id target changed')
+            if not self._is_connected():
+                if not self._serial_port or time.monotonic() < self._next_reconnect:
+                    return False
+                try:
+                    self._connect()
+                    self._log.info('DCS210PC serial connection restored on %s', self._serial_port)
+                except (OSError, serial.SerialException, RuntimeError, TimeoutError) as exc:
+                    self._disconnect(exc)
+                    return False
+            if check_health and time.monotonic() >= self._next_health_check:
+                self._next_health_check = time.monotonic() + self.ReconnectInterval
+                try:
+                    self._check_identity(self._send_command('SYSTEMINFO?'))
+                except (OSError, serial.SerialException, RuntimeError, TimeoutError) as exc:
+                    self._disconnect(exc)
+                    return False
+            return True
 
     def _require_idle(self):
         if self._is_acquiring or (self._acquisition_thread and self._acquisition_thread.is_alive()):
@@ -156,17 +222,25 @@ class DCS210Controller(CounterTimerController):
         if not self._is_connected():
             raise RuntimeError(f"DCS210 serial connection unavailable: {self._connection_error}")
         with self._lock:
-            self._serial.reset_input_buffer()
-            self._serial.write((command + "\r").encode("ascii"))
-            self._serial.flush()
-            return _read_serial_response(self._serial, timeout or self.Timeout, cancelled)
+            try:
+                self._serial.reset_input_buffer()
+                self._serial.write((command + "\r").encode("ascii"))
+                self._serial.flush()
+                return _read_serial_response(self._serial, timeout or self.Timeout, cancelled)
+            except (OSError, serial.SerialException, TimeoutError) as exc:
+                # Do not repeat DATA_COUNT? or any partially sent command.
+                self._disconnect(exc)
+                raise
 
-    def _init_device(self):
+    def _init_device(self, reconnecting=False):
         with self._lock:
             _hello(self._serial, self.Timeout)
-        self._identity = self._send_command("SYSTEMINFO?")
-        if not re.search(r"Zolix\s*,\s*DCS210PC\b", self._identity, re.I):
-            raise RuntimeError(f"Unexpected device identity: {self._identity}")
+        info = self._send_command("SYSTEMINFO?")
+        self._check_identity(info)
+        self._identity = info
+        if reconnecting:
+            # An interrupted measurement may still be running in the instrument.
+            self._send_command('Stop')
         self._send_command("DAQ_MODE Q")
         self._send_command("COUNT_MODE 3")
         # One integration per DATA_COUNT?, independent of the device's previous setup.
@@ -251,14 +325,27 @@ class DCS210Controller(CounterTimerController):
 
     def StateOne(self, axis):
         self._axis_role(axis)
-        if not self._is_connected():
-            return State.Off, f"DCS210 disconnected: {self._connection_error}"
-        if self._acquisition_error is not None:
-            return State.Fault, str(self._acquisition_error)
-        return (State.Moving, "Acquiring") if self._is_acquiring else (State.On, "Ready")
+        with self._lifecycle_lock:
+            if self._acquisition_thread and self._acquisition_thread.is_alive():
+                if (not self._is_connected() or
+                        serial_port_replaced(self._serial_port, self._port_identity)):
+                    self._acquisition_error = RuntimeError('COM lost during acquisition; acknowledge and start a new measurement')
+                    self._last_value = None
+                    self._cancelled.set()
+                    return State.Fault, str(self._acquisition_error)
+                return State.Moving, 'Acquiring'
+            if not self._ensure_connection(check_health=True):
+                state = State.Off if self.Offline or self._closed else State.Fault
+                return state, f"DCS210 disconnected: {self._connection_error}"
+            if self._acquisition_error is not None:
+                return State.Fault, f'{self._acquisition_error}; send2ctrl <controller> acknowledge'
+            return State.On, "Ready"
 
     def ReadOne(self, axis):
         role = self._axis_role(axis)
+        if (self._serial_port and serial_port_replaced(self._serial_port, self._port_identity)):
+            self._last_value = None
+            raise RuntimeError('DCS210 serial device changed; wait for connection recovery')
         if self._acquisition_error is not None:
             raise RuntimeError(str(self._acquisition_error))
         if role == "timer":
@@ -271,11 +358,16 @@ class DCS210Controller(CounterTimerController):
         self._axis_role(axis)
         if repetitions != 1 or latency != 0:
             raise NotImplementedError("Only single software-triggered integrations are supported")
+        self._require_idle()
+        if not self._ensure_connection():
+            raise RuntimeError(f'DCS210 disconnected: {self._connection_error}')
         # Sardana loads the master timer, which may be the separate timer axis.
         self._set_samplingtime(value)
 
     def PreStartAll(self):
         self._require_idle()
+        if not self._ensure_connection():
+            raise RuntimeError(f'DCS210 disconnected: {self._connection_error}')
         self._pending.clear()
 
     def PreStartOne(self, axis, value=None):
@@ -311,6 +403,8 @@ class DCS210Controller(CounterTimerController):
 
     def GetAxisExtraPar(self, axis, name):
         self._axis_role(axis)
+        if name.lower() == 'recoveryrequired':
+            return self._acquisition_error is not None
         if name.lower() != "offset":
             raise ValueError(name)
         return self._offsets[axis]
@@ -326,9 +420,22 @@ class DCS210Controller(CounterTimerController):
         return self.default_timer
 
     def Close(self):
-        self._stop_acquisition()
-        with self._lock:
-            if self._serial is not None:
-                self._serial.close()
+        self._closed = True
+        try:
+            self._stop_acquisition()
+        finally:
+            with self._lock:
+                self._disconnect('Connection intentionally closed')
+
+    def SendToCtrl(self, command):
+        if command.strip().lower() != 'acknowledge':
+            raise ValueError('Supported command: acknowledge')
+        with self._lifecycle_lock:
+            self._require_idle()
+            if not self._ensure_connection(check_health=True):
+                raise RuntimeError(f'DCS210 disconnected: {self._connection_error}')
+            self._acquisition_error = None
+            self._last_value = None
+            return 'Previous acquisition error acknowledged; start a new measurement explicitly'
 
     delete_device = Close
