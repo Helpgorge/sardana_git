@@ -1,2 +1,0 @@
-pyserial>=3.5,<4
-sardana>=3.7,<4
