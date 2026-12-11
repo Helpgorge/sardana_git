@@ -114,8 +114,6 @@ class SMCDZ15Controller(MotorController):
     """One SMCD motor per explicit COM port. No autodetect of this binary protocol."""
     MaxDevice = 1
     ctrl_properties = {
-        "MotorCount": {"type": int, DefaultValue: 0,
-                       "description": "SMCD has one motor: 0 disables configuration, 1 enables axis 1"},
         "SerialPort": {"type": str, DefaultValue: ""},
         "BaudRate": {"type": int, DefaultValue: 9600},
         "Timeout": {"type": float, DefaultValue: 1.0},
@@ -146,23 +144,20 @@ class SMCDZ15Controller(MotorController):
                    'SpeedCode', 'StartSpeedCode', 'AccelerationCode', 'steps_per_unit'}
         if set(self._axis_config) - allowed:
             raise ValueError(f'Unknown SMCD axis settings: {set(self._axis_config) - allowed}')
-        self._units = MotorUnits(self._axis_config) if self.MotorCount else None
+        self._units = MotorUnits(self._axis_config)
         integer(self.Address, 1, 8, "SMCD address")
         positive(self.Timeout, "Timeout")
         self._lock = threading.RLock()
         self._net = None
         self._connection_error = None
         self._axes = set()
-        self._scale = self._units.scale if self._units else None
+        self._scale = self._units.scale
         self._codes = {}
-        for key in (("SpeedCode", "StartSpeedCode", "AccelerationCode") if self.MotorCount else ()):
+        for key in ("SpeedCode", "StartSpeedCode", "AccelerationCode"):
             if key not in self._axis_config:
                 raise ValueError(f"Missing Tango parameter for SMCD: {key}")
             self._codes[key.lower()] = integer(self._axis_config[key], 1, 255, key)
         self._settings_applied = False
-        if self.MotorCount == 0:
-            self._connection_error = "No motors configured; set MotorCount"
-            return
         if self.Offline:
             self._connection_error = "Offline mode; configure SerialPort and set Offline=False before connecting"
             return
@@ -175,8 +170,6 @@ class SMCDZ15Controller(MotorController):
             self._connection_error = str(exc)
 
     def AddDevice(self, axis):
-        if self.MotorCount != 1:
-            raise ValueError("Set MotorCount=1 before registering the SMCD motor")
         integer(axis, 1, 1, "SMCD Sardana axis")
         self._axes.add(axis)
         if not self.Offline and self._net is not None:

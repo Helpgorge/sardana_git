@@ -170,19 +170,6 @@ REQUIRED_PROFILE_PARAMETERS = {
 }
 
 
-def empty_motor_profile(driver):
-    """Create an editable schema without supplying any motor setting values."""
-    if driver not in ('MercuryC862Controller', 'SMCDZ15Controller'):
-        raise ValueError('Automatic motor profiles are unsupported for ' + driver)
-    return {
-        'driver_class': driver,
-        'input_units': None,
-        'parameters': {key: None for key in REQUIRED_PROFILE_PARAMETERS[driver]},
-        'conversion': {key: None for key in ('kind', 'unit', 'counts_per_unit',
-                       'arm_length_mm', 'counts_per_mm', 'zero_count', 'max_angle_deg')},
-    }
-
-
 def profile_configuration_errors(record, models):
     errors = []
     driver = record['driver_class']
@@ -332,14 +319,14 @@ def resolve_axes(record, models, driver_name):
     return axes
 
 
-MOTOR_DRIVERS = {'MercuryC862Controller': 16, 'SMCDZ15Controller': 1}
+MOTOR_DRIVERS = {'MercuryC862Controller': 16}
 
 
 def sync_motor_bindings(database, device, driver, count):
-    """Prepare axes and blank profiles for MotorCount without serial I/O.
+    """Prepare only axis bindings; profiles are explicitly selected in Jive.
 
-    Incomplete templates are saved so they can be filled in Jive. Validation
-    before Pool startup/driver construction separately prevents their use.
+    Save unassigned bindings before validation. Never create, modify or delete
+    profile objects when synchronizing MotorCount.
     """
     maximum = MOTOR_DRIVERS[driver]
     if isinstance(count, bool): raise ValueError('MotorCount must be an integer')
@@ -347,7 +334,15 @@ def sync_motor_bindings(database, device, driver, count):
     except (TypeError, ValueError): raise ValueError('MotorCount must be an integer')
     if str(number) != str(count) or not 0 <= number <= maximum:
         raise ValueError(f'MotorCount must be an integer in 0..{maximum}')
-    count = number
+    return _sync_axis_bindings(database, device, driver, number)
+
+
+def sync_smcd_binding(database, device):
+    """SMCD always has one axis and no configurable motor count."""
+    return _sync_axis_bindings(database, device, 'SMCDZ15Controller', 1)
+
+
+def _sync_axis_bindings(database, device, driver, count):
     original = read_tree(database, device, True)
     if original and original.get('format_version') != 3:
         raise ValueError('Migrate controller configuration before setting MotorCount')
@@ -363,36 +358,17 @@ def sync_motor_bindings(database, device, driver, count):
             if controller and axis and controller[0].lower() == instance.lower():
                 if not 1 <= int(axis[0]) <= count:
                     raise ValueError(f'{name} is registered on axis {axis[0]}; remove it with udefelem before reducing MotorCount')
-    axes, new_profiles = {}, {}
+    axes = {}
     for axis in range(1, count + 1):
         key = str(axis)
         previous = original.get('axes', {}).get(key, {})
-        automatic = f'{instance}_axis{axis}'
-        model = previous.get('model') or automatic
-        target = MODEL_PREFIX + '/' + model
-        profile = read_tree(database, target)
-        if not profile:
-            if previous.get('model') and model != automatic:
-                raise ValueError(f'Profile not found: {model}')
-            existing = database.get_object_property_list(target, '*')
-            existing = list(existing.value_string) if hasattr(existing, 'value_string') else list(existing)
-            if existing: raise ValueError('Profile object already exists without a compatible schema: ' + target)
-            profile = empty_motor_profile(driver)
-            new_profiles[target] = profile
-        if profile.get('driver_class') != driver:
-            raise ValueError(f'Profile incompatible with {driver}: {model}')
-        axes[key] = {'name': previous.get('name') or f'{instance}: ось {axis}', 'model': model}
+        axes[key] = {'name': previous.get('name') or f'{instance}: ось {axis}',
+                     'model': previous.get('model') or ''}
     record = {'driver_class': driver, 'format_version': 3, 'axes': axes}
     old, new = (_encode_tree(original) if original else {}), _encode_tree(record)
     changed = {k: v for k, v in new.items() if old.get(k) != v}
     removed = list(set(old) - set(new))
-    created = []
     try:
-        for target, profile in new_profiles.items():
-            values = _encode_tree(profile)
-            created.append((target, list(values)))
-            database.put_property(target, values)
-            if read_tree(database, target) != profile: raise RuntimeError('Empty profile readback failed: ' + target)
         if changed: database.put_device_property(device, changed)
         if removed: database.delete_device_property(device, removed)
         if read_tree(database, device, True) != record: raise RuntimeError('Automatic binding readback failed')
@@ -400,9 +376,7 @@ def sync_motor_bindings(database, device, driver, count):
         if original: database.put_device_property(device, old)
         added = list(set(new) - set(old))
         if added: database.delete_device_property(device, added)
-        for target, names in reversed(created): database.delete_property(target, names)
         raise
-    for target in new_profiles: print('Created empty profile: ' + target)
     return record
 
 
@@ -423,6 +397,9 @@ def controller_config(instance, properties, controller_class, **kwargs):
     if driver in MOTOR_DRIVERS:
         count = next((v for k, v in props.items() if k.lower() == 'motorcount'), 0)
         record = sync_motor_bindings(database, device, driver, count)
+    elif driver == 'SMCDZ15Controller':
+        props = {k: v for k, v in props.items() if k.lower() != 'motorcount'}
+        record = sync_smcd_binding(database, device)
     else:
         record = read_tree(database, device, device=True)
     if record and record.get('format_version') != 3:
