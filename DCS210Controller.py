@@ -10,6 +10,7 @@ from sardana import State, DataAccess
 from sardana.pool.controller import CounterTimerController, DefaultValue
 from serial_support import is_auto_port, serial_ports, open_serial, positive, integer
 from serial_support import stable_serial_port, serial_port_identity, serial_port_replaced
+from device_config import controller_config, finite, save_profile_value, attribute_label
 
 
 class AcquisitionCancelled(Exception):
@@ -104,12 +105,22 @@ class DCS210Controller(CounterTimerController):
         "TimerAxis": {"type": int, DefaultValue: -1},
     }
     axis_attributes = {
+        "ChannelName": {"type": str, "access": DataAccess.ReadOnly},
         "Offset": {"type": float, "access": DataAccess.ReadWrite},
         "RecoveryRequired": {"type": bool, "access": DataAccess.ReadOnly},
     }
 
     def __init__(self, inst, props, *args, **kwargs):
+        props, self._axis_config, self._config_context = controller_config(inst, props, type(self), **kwargs)
         super().__init__(inst, props, *args, **kwargs)
+        allowed = {'name', 'model', 'input_units', 'conversion', 'Offset'}
+        for axis, config in self._axis_config.items():
+            integer(axis, 1, 2, 'DCS210 axis')
+            if set(config) - allowed:
+                raise ValueError(f'Unknown DCS210 axis settings: {set(config) - allowed}')
+            if 'Offset' not in config:
+                raise ValueError(f'Set Offset in the profile for channel {axis}')
+            finite(config['Offset'], 'Offset')
         positive(self.Timeout, "Timeout")
         positive(self.ReconnectInterval, "ReconnectInterval")
         self._counter_axis = self.CounterAxis if self.CounterAxis >= 0 else None
@@ -309,7 +320,7 @@ class DCS210Controller(CounterTimerController):
             else:
                 raise ValueError("DCS210 supports one counter and one optional timer")
         self._devices.add(axis)
-        self._offsets.setdefault(axis, 0.0)
+        self._offsets.setdefault(axis, finite(self._axis_config[axis]['Offset'], 'Offset'))
         self.default_timer = self._timer_axis or self._counter_axis
 
     def _axis_role(self, axis):
@@ -402,6 +413,8 @@ class DCS210Controller(CounterTimerController):
     AbortOne = StopOne
 
     def GetAxisExtraPar(self, axis, name):
+        if name.lower() == 'channelname':
+            return attribute_label(self._axis_config.get(axis, {}).get('name', ''), self.GetAxisName(axis))
         self._axis_role(axis)
         if name.lower() == 'recoveryrequired':
             return self._acquisition_error is not None
@@ -414,7 +427,9 @@ class DCS210Controller(CounterTimerController):
         value = float(value)
         if name.lower() != "offset" or not math.isfinite(value):
             raise ValueError("Offset must be finite")
-        self._offsets[axis] = value
+        with self._lock:
+            self._offsets[axis] = value
+            save_profile_value(self._config_context, axis, "parameters", "Offset", value)
 
     def get_default_timer(self):
         return self.default_timer

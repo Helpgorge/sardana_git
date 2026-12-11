@@ -2,7 +2,6 @@
 # -*- coding: utf-8 -*-
 
 import re
-import json
 import math
 import threading
 import time
@@ -13,6 +12,19 @@ from sardana import State, DataAccess
 from sardana.pool.controller import DefaultValue, MotorController
 from serial_support import is_auto_port, serial_ports, open_serial, positive, integer
 from serial_support import stable_serial_port, serial_port_identity, serial_port_replaced
+from device_config import controller_config, MotorUnits, save_profile_value, attribute_label, finite
+
+
+def parameter_integer(value, name):
+    """Validate command syntax, without imposing equipment parameter ranges."""
+    if isinstance(value, bool):
+        raise ValueError(f'{name} must be an integer')
+    if isinstance(value, int):
+        return value
+    number = finite(value, name)
+    if not number.is_integer():
+        raise ValueError(f'{name} must be an integer')
+    return int(number)
 
 
 class MercuryC862Error(Exception):
@@ -171,25 +183,19 @@ class MercuryNetwork:
         self._execute("LL", wait_response=False)
 
     def set_velocity(self, vel: int):
-        if not 0 < vel < 500000:
-            raise ValueError("Velocity must be 1..499999")
-        self._execute(f"SV{int(vel)}", wait_response=False)
+        self._execute(f"SV{parameter_integer(vel, 'SV')}", wait_response=False)
 
     def set_acceleration(self, acc: int):
-        if acc < 200:
-            raise ValueError("Acceleration must be >= 200")
-        self._execute(f"SA{int(acc)}", wait_response=False)
+        self._execute(f"SA{parameter_integer(acc, 'SA')}", wait_response=False)
 
-    def set_pid(self, p: int, i: int = 0, d: int = 0, ilimit: int = 2000):
-        self._execute(f"DP{int(p)}", wait_response=False)
-        self._execute(f"DI{int(i)}", wait_response=False)
-        self._execute(f"DD{int(d)}", wait_response=False)
-        self._execute(f"DL{int(ilimit)}", wait_response=False)
+    def set_pid(self, p: int, i: int, d: int, ilimit: int):
+        self._execute(f"DP{parameter_integer(p, 'DP')}", wait_response=False)
+        self._execute(f"DI{parameter_integer(i, 'DI')}", wait_response=False)
+        self._execute(f"DD{parameter_integer(d, 'DD')}", wait_response=False)
+        self._execute(f"DL{parameter_integer(ilimit, 'DL')}", wait_response=False)
 
     def set_max_error(self, max_err: int):
-        if not 0 < max_err < 32767:
-            raise ValueError("Maximum following error must be 1..32766")
-        self._execute(f"SM{int(max_err)}", wait_response=False)
+        self._execute(f"SM{parameter_integer(max_err, 'SM')}", wait_response=False)
 
     def abort(self):
         self._execute("AB", wait_response=False)
@@ -274,25 +280,6 @@ class MercuryNetwork:
             return int(match.group(1))
         raise MercuryC862Error(f"Can't parse position: {resp}")
 
-    def initialize_default(
-        self,
-        velocity: int = 50000,
-        acceleration: int = 350000,
-        p_gain: int = 300,
-        i_gain: int = 20,
-        d_gain: int = 300,
-        max_following_error: int = 30000,
-    ):
-        self.reset()
-        self.brake_off()
-        self.limits_on()
-        self.set_velocity(velocity)
-        self.set_acceleration(acceleration)
-        self.set_pid(p_gain, i_gain, d_gain)
-        self.set_max_error(max_following_error)
-        self.define_home()
-        self.motor_on()
-
     def close(self):
         self._closed = True
         self._lost_connection('Connection intentionally closed')
@@ -345,6 +332,8 @@ class MercuryC862Controller(MotorController):
 
     MaxDevice = 16
     ctrl_properties = {
+        "MotorCount": {"type": int, DefaultValue: 0,
+                       "description": "Number of configured motors; axes 1..MotorCount"},
         "SerialPort": {"type": str, DefaultValue: "auto",
                        "description": "COM3, /dev/ttyS0, /dev/ttyUSB0 or auto"},
         "BaudRate": {"type": int, DefaultValue: 9600},
@@ -353,18 +342,12 @@ class MercuryC862Controller(MotorController):
                               "description": "Minimum seconds between failed COM reopen attempts"},
         "Offline": {"type": bool, DefaultValue: False,
                     "description": "Register disconnected hardware without opening or probing serial ports"},
-        "AddressOffset": {"type": int, DefaultValue: -1},
-        "AxisConfigFile": {"type": str, DefaultValue: "",
-                           "description": "JSON file with settings per Sardana axis"},
-        "InitializeOnAdd": {"type": bool, DefaultValue: False},
-        "ResetOnInit": {"type": bool, DefaultValue: False},
-        "DefineHomeOnInit": {"type": bool, DefaultValue: False},
-        "EnableLimits": {"type": bool, DefaultValue: True},
-        "LimitActiveHigh": {"type": bool, DefaultValue: True},
-        "MaxFollowingError": {"type": int, DefaultValue: 30000},
         "FaultOnErrorCode": {"type": bool, DefaultValue: False},
     }
     axis_attributes = {
+        "MotorName": {"type": str, "access": DataAccess.ReadOnly},
+        "MotorModel": {"type": str, "access": DataAccess.ReadOnly},
+        "InputUnits": {"type": str, "access": DataAccess.ReadOnly},
         "ControllerAddress": {"type": int, "access": DataAccess.ReadOnly},
         "ProportionalGain": {"type": int, "access": DataAccess.ReadWrite},
         "IntegralGain": {"type": int, "access": DataAccess.ReadWrite},
@@ -379,31 +362,23 @@ class MercuryC862Controller(MotorController):
         "proportionalgain": "DP", "integralgain": "DI", "derivativegain": "DD",
         "integrallimit": "DL", "maxfollowingerror": "SM", "accelerationcounts": "SA",
     }
-    PARAM_RANGES = {
-        "DP": (0, 32766), "DI": (0, 32766), "DD": (0, 32766), "DL": (0, 32766),
-        "SV": (1, 499999), "SA": (200, 1073741822), "SM": (1, 32766),
-    }
-    DEFAULT_PARAMS = {"DP": 300, "DI": 20, "DD": 300, "DL": 2000,
-                      "SV": 50000, "SA": 350000}
-
+    PARAM_NAMES = {'DP', 'DI', 'DD', 'DL', 'SV', 'SA', 'SM'}
     def __init__(self, inst, props, *args, **kwargs):
+        props, unified_axes, self._config_context = controller_config(inst, props, type(self), **kwargs)
         super().__init__(inst, props, *args, **kwargs)
         positive(self.Timeout, "Timeout")
         positive(self.ReconnectInterval, "ReconnectInterval")
-        integer(self.MaxFollowingError, 1, 32766, "MaxFollowingError")
-        self._axis_config = {}
-        if self.AxisConfigFile:
-            with open(self.AxisConfigFile, encoding="utf-8") as stream:
-                config = json.load(stream)
-            self._axis_config = {int(k): v for k, v in config["axes"].items()}
+        self._axis_config = unified_axes
         addresses = []
         for axis, config in self._axis_config.items():
             integer(axis, 1, 16, "Sardana axis")
-            allowed = set(self.PARAM_RANGES) | {"address", "steps_per_unit", "enable_limits", "limit_active_high", "ranges"}
+            allowed = set(self.PARAM_NAMES) | {"address", "steps_per_unit", "enable_limits", "limit_active_high",
+                                                "name", "model", "input_units", "conversion"}
             if set(config) - allowed:
                 raise ValueError(f"Unknown axis settings: {set(config) - allowed}")
             addresses.append(self._address(axis))
             self._make_params(axis)
+            MotorUnits(config)
         if len(addresses) != len(set(addresses)):
             raise ValueError("Mercury addresses must be unique")
         self._lock = threading.RLock()
@@ -414,11 +389,15 @@ class MercuryC862Controller(MotorController):
         self._axes = set()
         self._params = {}
         self._scale = {}
+        self._units = {}
         self._position_offsets = {}
         self._target = {}
         self._last_status = {}
         self._generation = 0
         self._recovery_axes = set()
+        if self.MotorCount == 0:
+            self._connection_error = "No motors configured; set MotorCount"
+            return
         if self.Offline:
             self._connection_error = "Offline mode; configure SerialPort and set Offline=False before connecting"
             return
@@ -436,30 +415,23 @@ class MercuryC862Controller(MotorController):
     def _address(self, axis):
         integer(axis, 1, 16, "Sardana axis")
         config = self._axis_config.get(axis, {})
-        return integer(config.get("address", axis + self.AddressOffset), 0, 15, "Mercury address")
+        if config.get("address") is None:
+            raise ValueError(f"Set the PI address explicitly in Tango for axis {axis}")
+        return integer(config["address"], 0, 15, "Mercury address")
 
     def _make_params(self, axis):
         config = self._axis_config.get(axis, {})
-        params = dict(self.DEFAULT_PARAMS, SM=self.MaxFollowingError)
-        params.update({k: v for k, v in config.items() if k in self.PARAM_RANGES})
-        if set(config.get("ranges", {})) - set(self.PARAM_RANGES):
-            raise ValueError("Unknown parameter in motor ranges")
+        missing = (self.PARAM_NAMES | {"enable_limits", "limit_active_high"}) - config.keys()
+        if missing:
+            raise ValueError(f"Missing Tango parameters for PI axis {axis}: {sorted(missing)}")
+        params = {k: config[k] for k in self.PARAM_NAMES}
         for name, value in params.items():
-            params[name] = integer(value, *self._bounds(axis, name), name)
+            params[name] = parameter_integer(value, name)
         positive(config.get("steps_per_unit", 1), "steps_per_unit")
         for name in ("enable_limits", "limit_active_high"):
             if name in config and not isinstance(config[name], bool):
-                raise ValueError(f"{name} must be a JSON boolean")
+                raise ValueError(f"{name} must be a boolean")
         return params
-
-    def _bounds(self, axis, name):
-        low, high = self.PARAM_RANGES[name]
-        bounds = self._axis_config.get(axis, {}).get("ranges", {}).get(name, [low, high])
-        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
-            raise ValueError(f"Range for {name} must be [minimum, maximum]")
-        minimum = integer(bounds[0], low, high, f"{name} minimum")
-        maximum = integer(bounds[1], minimum, high, f"{name} maximum")
-        return minimum, maximum
 
     def _is_connected(self):
         # A temporarily absent serial handle is recovered at the next read/select.
@@ -479,18 +451,24 @@ class MercuryC862Controller(MotorController):
             self._log.warning('Mercury USB connection restored; inspect positions and acknowledge each axis')
 
     def AddDevice(self, axis):
+        if not 1 <= axis <= self.MotorCount:
+            raise ValueError(f"Axis {axis} is outside configured MotorCount={self.MotorCount}")
         address = self._address(axis)
         if any(self._address(a) == address for a in self._axes if a != axis):
             raise ValueError(f"Duplicate Mercury address {address}")
         self._params[axis] = self._make_params(axis)
-        self._scale[axis] = positive(self._axis_config.get(axis, {}).get("steps_per_unit", 1), "steps_per_unit")
+        self._units[axis] = MotorUnits(self._axis_config.get(axis, {}))
+        self._scale[axis] = self._units[axis].scale
         self._position_offsets[axis] = 0.0
         self._axes.add(axis)
-        if self.InitializeOnAdd:
-            self._init_axis(axis)
+        if not self.Offline:
+            try:
+                self._read_status(axis)
+            except (OSError, serial.SerialException, MercuryC862Error) as exc:
+                self._log.warning("Automatic PI configuration pending for axis %s: %s", axis, exc)
 
-    def _init_axis(self, axis):
-        """Only explicit initialization writes PID, enables servo, or defines home."""
+    def _apply_axis_settings(self, axis):
+        """Automatically apply DB settings while stopped, preserving coordinates."""
         with self._lock:
             self._select_axis(axis)
             status = self._net.get_status_dict()
@@ -500,27 +478,25 @@ class MercuryC862Controller(MotorController):
                 raise MercuryC862Error("Stop this axis before initializing it")
             params = self._params[axis]
             config = self._axis_config.get(axis, {})
-            if self.ResetOnInit:
-                self._net.reset()
             self._net.brake_off()
-            high = config.get("limit_active_high", self.LimitActiveHigh)
+            high = config["limit_active_high"]
             (self._net.limits_logic_high if high else self._net.limits_logic_low)()
-            enabled = config.get("enable_limits", self.EnableLimits)
+            enabled = config["enable_limits"]
             (self._net.limits_on if enabled else self._net.limits_off)()
             for name, value in params.items():
                 self._net._execute(f"{name}{value}", wait_response=False)
-            if self.DefineHomeOnInit:
-                self._net.define_home()
             # Capture present position before enabling the loop (MF can leave an old target).
             self._net.abort()
             self._net.motor_on()
             self._init_done.add(axis)
-            self._recovery_axes.discard(axis)
 
     def _read_status(self, axis):
         with self._lock:
             self._select_axis(axis)
             status = self._net.get_status_dict()
+            if axis not in self._init_done and not status.get("error") and status["trajectory_complete"]:
+                self._apply_axis_settings(axis)
+                status = self._net.get_status_dict()
         self._last_status[axis] = status
         return status
 
@@ -540,7 +516,7 @@ class MercuryC862Controller(MotorController):
             if status["limit_exceeded"]:
                 return State.Alarm, "Limit switch reached", limits
             if not status["servo_enabled"]:
-                return State.Off, "Servo off; explicitly initialize this axis", limits
+                return State.Off, "Servo off; automatic configuration has not enabled this axis", limits
             if status["trajectory_complete"]:
                 self._target.pop(axis, None)
                 return State.On, f"Ready; {status['raw']}", limits
@@ -551,11 +527,11 @@ class MercuryC862Controller(MotorController):
     def ReadOne(self, axis):
         with self._lock:
             self._select_axis(axis)
-            return self._net.get_position() / self._scale[axis] + self._position_offsets[axis]
+            return self._units[axis].from_counts(self._net.get_position(), self._position_offsets[axis])
 
     def PreStartOne(self, axis, position):
         positive(self._scale[axis], "steps_per_unit")
-        value = (float(position) - self._position_offsets[axis]) * self._scale[axis]
+        value = self._units[axis].to_counts(position, self._position_offsets[axis])
         integer(round(value), -2147483647, 2147483647, "encoder target")
         return True
 
@@ -567,10 +543,10 @@ class MercuryC862Controller(MotorController):
                 raise MercuryC862Error('COM restored: inspect position and acknowledge this axis before a new move')
             status = self._net.get_status_dict()
             if status.get("error") or not status["servo_enabled"]:
-                raise MercuryC862Error("Servo unavailable: initialize this axis explicitly")
+                raise MercuryC862Error("Servo unavailable after automatic configuration")
             if status["excessive_error"] or (status["error_code"] and self.FaultOnErrorCode):
                 raise MercuryC862Error(f"Mercury fault: {status['raw']}")
-            pos = int(round((float(position) - self._position_offsets[axis]) * self._scale[axis]))
+            pos = int(round(self._units[axis].to_counts(position, self._position_offsets[axis])))
             self._net.move_absolute(pos)
             self._target[axis] = pos
 
@@ -601,6 +577,7 @@ class MercuryC862Controller(MotorController):
         self._target.pop(axis, None)
         self._params.pop(axis, None)
         self._scale.pop(axis, None)
+        self._units.pop(axis, None)
         self._position_offsets.pop(axis, None)
         self._recovery_axes.discard(axis)
 
@@ -627,16 +604,24 @@ class MercuryC862Controller(MotorController):
 
     def set_param(self, axis, param, value):
         param = param.upper()
-        if param not in self.PARAM_RANGES:
+        if param not in self.PARAM_NAMES:
             raise ValueError(f"Unsupported parameter: {param}")
-        value = integer(value, *self._bounds(axis, param), param)
+        value = parameter_integer(value, param)
         with self._lock:
             self._select_axis(axis)
             self._net._execute(f"{param}{value}", wait_response=False)
             self._params[axis][param] = value
+            save_profile_value(self._config_context, axis, "parameters", param, value)
 
     def GetAxisExtraPar(self, axis, name):
         name = name.lower()
+        if name == "motorname":
+            return attribute_label(self._units[axis].name, self.GetAxisName(axis))
+        if name == "motormodel":
+            return self._units[axis].model
+        if name == "inputunits":
+            unit = self._units[axis].unit
+            return ("steps" if self._scale[axis] == 1 else "custom") if unit == "custom" else unit
         if name == "controlleraddress":
             return self._address(axis)
         if name == "initialized":
@@ -656,6 +641,8 @@ class MercuryC862Controller(MotorController):
         if name == "velocity":
             return params["SV"] / self._scale[axis]
         if name in ("acceleration", "deceleration"):
+            if params["SA"] == 0:
+                raise ValueError("Acceleration time is undefined when SA is zero")
             return params["SV"] / params["SA"]
         if name == "base_rate":
             return 0.0
@@ -664,15 +651,20 @@ class MercuryC862Controller(MotorController):
     def SetAxisPar(self, axis, name, value):
         name = name.lower()
         if name == "step_per_unit":
-            self._scale[axis] = positive(value, name)
+            self._units[axis].set_scale(value)
+            self._scale[axis] = self._units[axis].scale
+            if self._units[axis].unit == "custom":
+                save_profile_value(self._config_context, axis, "parameters", "steps_per_unit", self._scale[axis])
         elif name == "velocity":
-            seconds = self.GetAxisPar(axis, "acceleration")
-            speed = integer(round(positive(value, name) * self._scale[axis]), *self._bounds(axis, "SV"), "SV")
-            acc = integer(round(speed / seconds), *self._bounds(axis, "SA"), "SA")
+            speed = round(finite(value, name) * self._scale[axis])
+            previous = self._params[axis]
+            acc = round(speed * previous["SA"] / previous["SV"]) if previous["SV"] else previous["SA"]
             self.set_param(axis, "SV", speed)
             self.set_param(axis, "SA", acc)
         elif name in ("acceleration", "deceleration"):
-            seconds = positive(value, name)
+            seconds = finite(value, name)
+            if seconds == 0:
+                raise ValueError("Cannot convert zero acceleration time to encoder acceleration")
             self.set_param(axis, "SA", round(self._params[axis]["SV"] / seconds))
         elif name == "base_rate" and float(value) == 0:
             return
@@ -685,21 +677,18 @@ class MercuryC862Controller(MotorController):
             raise ValueError("Position must be finite")
         with self._lock:
             self._select_axis(axis)
-            self._position_offsets[axis] = position - self._net.get_position() / self._scale[axis]
+            self._position_offsets[axis] = position - self._units[axis].from_counts(self._net.get_position())
 
     def SendToCtrl(self, command):
-        """Explicit initialization, or acknowledgement without changing motor settings."""
+        """Acknowledge inspected positions after recovery; setup is automatic."""
         words = command.split()
-        if len(words) != 2 or words[0].lower() not in ("initialize", "acknowledge"):
-            raise ValueError("Supported commands: initialize <axis>, acknowledge <axis>")
+        if len(words) != 2 or words[0].lower() != 'acknowledge':
+            raise ValueError('Supported command: acknowledge <axis>; initialization is automatic')
         axis = int(words[1])
-        if words[0].lower() == 'acknowledge':
-            with self._lock:
-                self._select_axis(axis)
-                status = self._net.get_status_dict()
-                if status.get('error') or not status.get('trajectory_complete'):
-                    raise MercuryC862Error('Cannot acknowledge an invalid status or a moving motor')
-                self._recovery_axes.discard(axis)
-            return f'Connection recovery acknowledged for axis {axis}; motor parameters unchanged'
-        self._init_axis(axis)
-        return f"Initialized axis {axis} at Mercury address {self._address(axis)}"
+        with self._lock:
+            self._select_axis(axis)
+            status = self._net.get_status_dict()
+            if status.get('error') or not status.get('trajectory_complete'):
+                raise MercuryC862Error('Cannot acknowledge an invalid status or a moving motor')
+            self._recovery_axes.discard(axis)
+        return f'Connection recovery acknowledged for axis {axis}; motor parameters unchanged'

@@ -7,6 +7,7 @@ import time
 from sardana import State, DataAccess
 from sardana.pool.controller import MotorController, DefaultValue
 from serial_support import open_serial, positive, integer, read_exact, is_auto_port
+from device_config import controller_config, MotorUnits, save_profile_value, attribute_label
 
 
 class SMCDError(RuntimeError):
@@ -113,6 +114,8 @@ class SMCDZ15Controller(MotorController):
     """One SMCD motor per explicit COM port. No autodetect of this binary protocol."""
     MaxDevice = 1
     ctrl_properties = {
+        "MotorCount": {"type": int, DefaultValue: 0,
+                       "description": "SMCD has one motor: 0 disables configuration, 1 enables axis 1"},
         "SerialPort": {"type": str, DefaultValue: ""},
         "BaudRate": {"type": int, DefaultValue: 9600},
         "Timeout": {"type": float, DefaultValue: 1.0},
@@ -123,6 +126,9 @@ class SMCDZ15Controller(MotorController):
                              "description": "sign_magnitude or twos_complement; verify against hardware"},
     }
     axis_attributes = {
+        "MotorName": {"type": str, "access": DataAccess.ReadOnly},
+        "MotorModel": {"type": str, "access": DataAccess.ReadOnly},
+        "InputUnits": {"type": str, "access": DataAccess.ReadOnly},
         "ControllerAddress": {"type": int, "access": DataAccess.ReadOnly},
         "SpeedCode": {"type": int, "access": DataAccess.ReadWrite},
         "StartSpeedCode": {"type": int, "access": DataAccess.ReadWrite},
@@ -131,16 +137,32 @@ class SMCDZ15Controller(MotorController):
     EXTRA_COMMANDS = {"speedcode": "SS", "startspeedcode": "ST", "accelerationcode": "SA"}
 
     def __init__(self, inst, props, *args, **kwargs):
+        props, axes, self._config_context = controller_config(inst, props, type(self), **kwargs)
         super().__init__(inst, props, *args, **kwargs)
+        if set(axes) - {1}:
+            raise ValueError('SMCD supports one Sardana axis (1)')
+        self._axis_config = axes.get(1, {})
+        allowed = {'name', 'model', 'input_units', 'conversion',
+                   'SpeedCode', 'StartSpeedCode', 'AccelerationCode', 'steps_per_unit'}
+        if set(self._axis_config) - allowed:
+            raise ValueError(f'Unknown SMCD axis settings: {set(self._axis_config) - allowed}')
+        self._units = MotorUnits(self._axis_config) if self.MotorCount else None
         integer(self.Address, 1, 8, "SMCD address")
         positive(self.Timeout, "Timeout")
         self._lock = threading.RLock()
         self._net = None
         self._connection_error = None
         self._axes = set()
-        self._scale = 1.0
-        # Manual's power-on defaults; not hardware readbacks. Change via attributes.
-        self._codes = {"speedcode": 25, "startspeedcode": 20, "accelerationcode": 1}
+        self._scale = self._units.scale if self._units else None
+        self._codes = {}
+        for key in (("SpeedCode", "StartSpeedCode", "AccelerationCode") if self.MotorCount else ()):
+            if key not in self._axis_config:
+                raise ValueError(f"Missing Tango parameter for SMCD: {key}")
+            self._codes[key.lower()] = integer(self._axis_config[key], 1, 255, key)
+        self._settings_applied = False
+        if self.MotorCount == 0:
+            self._connection_error = "No motors configured; set MotorCount"
+            return
         if self.Offline:
             self._connection_error = "Offline mode; configure SerialPort and set Offline=False before connecting"
             return
@@ -153,8 +175,15 @@ class SMCDZ15Controller(MotorController):
             self._connection_error = str(exc)
 
     def AddDevice(self, axis):
+        if self.MotorCount != 1:
+            raise ValueError("Set MotorCount=1 before registering the SMCD motor")
         integer(axis, 1, 1, "SMCD Sardana axis")
         self._axes.add(axis)
+        if not self.Offline and self._net is not None:
+            try:
+                self._apply_axis_settings(axis)
+            except (OSError, SMCDError) as exc:
+                self._log.warning("Automatic SMCD configuration pending: %s", exc)
 
     def _require(self, axis):
         if axis not in self._axes:
@@ -169,6 +198,8 @@ class SMCDZ15Controller(MotorController):
             self._require(axis)
             with self._lock:
                 state = self._net.get_state()
+                if state == 0x30 and not self._settings_applied:
+                    self._apply_axis_settings(axis)
                 lower, upper = self._net.get_limits()
             limits = (self.LowerLimitSwitch if lower else 0) | (self.UpperLimitSwitch if upper else 0)
             if state != 0x30:
@@ -182,11 +213,11 @@ class SMCDZ15Controller(MotorController):
     def ReadOne(self, axis):
         self._require(axis)
         with self._lock:
-            return self._net.get_position() / self._scale
+            return self._units.from_counts(self._net.get_position())
 
     def PreStartOne(self, axis, position):
         self._require(axis)
-        value = float(position) * self._scale
+        value = self._units.to_counts(position)
         integer(round(value), -0x7FFFFF, 0x7FFFFF, "SMCD target")
         return True
 
@@ -196,7 +227,7 @@ class SMCDZ15Controller(MotorController):
             if self._net.get_state() != 0x30:
                 raise SMCDError("SMCD is already moving")
             current = self._net.get_position()
-            target = round(float(position) * self._scale)
+            target = round(self._units.to_counts(position))
             self._net.move_relative(target - current)
 
     def StopOne(self, axis):
@@ -208,13 +239,19 @@ class SMCDZ15Controller(MotorController):
 
     def DefinePosition(self, axis, position):
         self._require(axis)
-        data = encode_position(round(float(position) * self._scale), self.PositionEncoding)
+        data = encode_position(round(self._units.to_counts(position)), self.PositionEncoding)
         with self._lock:
             if self._net.get_state() != 0x30:
                 raise SMCDError("Cannot redefine position while moving")
             self._net.command("SP", data)
 
     def GetAxisExtraPar(self, axis, name):
+        if name.lower() == 'motorname':
+            return attribute_label(self._units.name, self.GetAxisName(axis))
+        if name.lower() == 'motormodel':
+            return self._units.model
+        if name.lower() == 'inputunits':
+            return ('steps' if self._scale == 1 else 'custom') if self._units.unit == 'custom' else self._units.unit
         if name.lower() == "controlleraddress":
             return self.Address
         return self._codes[name.lower()]
@@ -226,6 +263,8 @@ class SMCDZ15Controller(MotorController):
         with self._lock:
             self._net.command(self.EXTRA_COMMANDS[name], bytes([value]))
             self._codes[name] = value
+            field = {"speedcode": "SpeedCode", "startspeedcode": "StartSpeedCode", "accelerationcode": "AccelerationCode"}[name]
+            save_profile_value(self._config_context, axis, "parameters", field, value)
 
     def GetAxisPar(self, axis, name):
         name = name.lower()
@@ -240,12 +279,24 @@ class SMCDZ15Controller(MotorController):
     def SetAxisPar(self, axis, name, value):
         name = name.lower()
         if name == "step_per_unit":
-            self._scale = positive(value, name)
+            self._units.set_scale(value)
+            self._scale = self._units.scale
+            if self._units.unit == "custom":
+                save_profile_value(self._config_context, axis, "parameters", "steps_per_unit", self._scale)
         elif name in ("velocity", "base_rate"):
             key = "speedcode" if name == "velocity" else "startspeedcode"
             self.SetAxisExtraPar(axis, key, code_from_speed(float(value) * self._scale))
         else:
             raise NotImplementedError("Use AccelerationCode; no documented conversion to seconds")
+
+    def _apply_axis_settings(self, axis):
+        self._require(axis)
+        with self._lock:
+            if self._net.get_state() != 0x30:
+                return
+            for name, value in self._codes.items():
+                self._net.command(self.EXTRA_COMMANDS[name], bytes([value]))
+            self._settings_applied = True
 
     def DeleteDevice(self, axis):
         if axis in self._axes and self._net is not None:
