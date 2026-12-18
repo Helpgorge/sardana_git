@@ -12,7 +12,7 @@ from sardana import State, DataAccess
 from sardana.pool.controller import DefaultValue, MotorController
 from serial_support import is_auto_port, serial_ports, open_serial, positive, integer
 from serial_support import stable_serial_port, serial_port_identity, serial_port_replaced
-from device_config import controller_config, MotorUnits, save_profile_value, attribute_label, finite
+from device_config import controller_config, MotorUnits, save_profile_value, attribute_label, finite, PI_COMMANDS
 
 
 def parameter_integer(value, name):
@@ -362,7 +362,7 @@ class MercuryC862Controller(MotorController):
         "proportionalgain": "DP", "integralgain": "DI", "derivativegain": "DD",
         "integrallimit": "DL", "maxfollowingerror": "SM", "accelerationcounts": "SA",
     }
-    PARAM_NAMES = {'DP', 'DI', 'DD', 'DL', 'SV', 'SA', 'SM'}
+    PARAM_NAMES = PI_COMMANDS
     def __init__(self, inst, props, *args, **kwargs):
         props, unified_axes, self._config_context = controller_config(inst, props, type(self), **kwargs)
         super().__init__(inst, props, *args, **kwargs)
@@ -421,12 +421,8 @@ class MercuryC862Controller(MotorController):
 
     def _make_params(self, axis):
         config = self._axis_config.get(axis, {})
-        missing = (self.PARAM_NAMES | {"enable_limits", "limit_active_high"}) - config.keys()
-        if missing:
-            raise ValueError(f"Missing Tango parameters for PI axis {axis}: {sorted(missing)}")
-        params = {k: config[k] for k in self.PARAM_NAMES}
-        for name, value in params.items():
-            params[name] = parameter_integer(value, name)
+        params = {k: parameter_integer(config[k], k) for k in self.PARAM_NAMES
+                  if config.get(k) is not None}
         positive(config.get("steps_per_unit", 1), "steps_per_unit")
         for name in ("enable_limits", "limit_active_high"):
             if name in config and not isinstance(config[name], bool):
@@ -479,10 +475,12 @@ class MercuryC862Controller(MotorController):
             params = self._params[axis]
             config = self._axis_config.get(axis, {})
             self._net.brake_off()
-            high = config["limit_active_high"]
-            (self._net.limits_logic_high if high else self._net.limits_logic_low)()
-            enabled = config["enable_limits"]
-            (self._net.limits_on if enabled else self._net.limits_off)()
+            high = config.get("limit_active_high")
+            if high is not None:
+                (self._net.limits_logic_high if high else self._net.limits_logic_low)()
+            enabled = config.get("enable_limits")
+            if enabled is not None:
+                (self._net.limits_on if enabled else self._net.limits_off)()
             for name, value in params.items():
                 self._net._execute(f"{name}{value}", wait_response=False)
             # Capture present position before enabling the loop (MF can leave an old target).
@@ -613,6 +611,11 @@ class MercuryC862Controller(MotorController):
             self._params[axis][param] = value
             save_profile_value(self._config_context, axis, "parameters", param, value)
 
+    def _configured_value(self, axis, key):
+        if key not in self._params[axis]:
+            raise ValueError(f"Axis {axis}: Config/parameters/{key} is blank in {self._units[axis].model}")
+        return self._params[axis][key]
+
     def GetAxisExtraPar(self, axis, name):
         name = name.lower()
         if name == "motorname":
@@ -628,22 +631,22 @@ class MercuryC862Controller(MotorController):
             return axis in self._init_done
         if name == "recoveryrequired":
             return axis in self._recovery_axes
-        return self._params[axis][self.PARAM_ATTRIBUTES[name]]
+        return self._configured_value(axis, self.PARAM_ATTRIBUTES[name])
 
     def SetAxisExtraPar(self, axis, name, value):
         self.set_param(axis, self.PARAM_ATTRIBUTES[name.lower()], value)
 
     def GetAxisPar(self, axis, name):
         name = name.lower()
-        params = self._params[axis]
         if name == "step_per_unit":
             return self._scale[axis]
         if name == "velocity":
-            return params["SV"] / self._scale[axis]
+            return self._configured_value(axis, "SV") / self._scale[axis]
         if name in ("acceleration", "deceleration"):
-            if params["SA"] == 0:
+            acceleration = self._configured_value(axis, "SA")
+            if acceleration == 0:
                 raise ValueError("Acceleration time is undefined when SA is zero")
-            return params["SV"] / params["SA"]
+            return self._configured_value(axis, "SV") / acceleration
         if name == "base_rate":
             return 0.0
         raise ValueError(f"Unsupported axis parameter: {name}")
@@ -657,15 +660,15 @@ class MercuryC862Controller(MotorController):
                 save_profile_value(self._config_context, axis, "parameters", "steps_per_unit", self._scale[axis])
         elif name == "velocity":
             speed = round(finite(value, name) * self._scale[axis])
-            previous = self._params[axis]
-            acc = round(speed * previous["SA"] / previous["SV"]) if previous["SV"] else previous["SA"]
+            previous = self._params[axis].copy()
             self.set_param(axis, "SV", speed)
-            self.set_param(axis, "SA", acc)
+            if previous.get("SV") and "SA" in previous:
+                self.set_param(axis, "SA", round(speed * previous["SA"] / previous["SV"]))
         elif name in ("acceleration", "deceleration"):
             seconds = finite(value, name)
             if seconds == 0:
                 raise ValueError("Cannot convert zero acceleration time to encoder acceleration")
-            self.set_param(axis, "SA", round(self._params[axis]["SV"] / seconds))
+            self.set_param(axis, "SA", round(self._configured_value(axis, "SV") / seconds))
         elif name == "base_rate" and float(value) == 0:
             return
         else:

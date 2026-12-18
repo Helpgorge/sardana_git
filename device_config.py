@@ -11,6 +11,21 @@ CONFIG_PREFIX = 'Config/'
 MODEL_PREFIX = 'Sardana/Models'
 LEGACY_CATALOG_OBJECT = 'Sardana/Configuration'
 
+PI_COMMANDS = ('DP', 'DI', 'DD', 'DL', 'SV', 'SA', 'SM')
+PI_FIELDS = {
+    'parameters': {
+        'address': 'int', **dict.fromkeys(PI_COMMANDS, 'int'),
+        'enable_limits': 'bool', 'limit_active_high': 'bool', 'steps_per_unit': 'float',
+    },
+    'conversion': {
+        'kind': 'str', 'unit': 'str', 'counts_per_unit': 'float',
+        'arm_length_mm': 'float', 'counts_per_mm': 'float',
+        'zero_count': 'float', 'max_angle_deg': 'float',
+    },
+}
+PI_TYPES = {f'/{section}/{key}': tag for section, fields in PI_FIELDS.items()
+            for key, tag in fields.items()}
+
 
 def _encode_tree(value, prefix=CONFIG_PREFIX):
     """Encode a typed tree as scalar Tango properties plus a type index.
@@ -20,13 +35,16 @@ def _encode_tree(value, prefix=CONFIG_PREFIX):
     Actual values remain separate properties editable in Jive.
     """
     result, types = {}, []
+    pi_profile = (isinstance(value, dict) and value.get('driver_class') == 'MercuryC862Controller'
+                  and 'axes' not in value)
     def visit(item, path):
         kind = type(item)
         labels = {dict: 'dict', list: 'list', str: 'str', bool: 'bool',
                   int: 'int', float: 'float', type(None): 'none'}
         if kind not in labels:
             raise ValueError(f'Unsupported configuration value at {path}')
-        types.append(path + '=' + labels[kind])
+        tag = PI_TYPES.get(path, labels[kind]) if pi_profile else labels[kind]
+        types.append(path + '=' + tag)
         if kind is dict:
             for key, child in item.items():
                 if not isinstance(key, str):
@@ -52,12 +70,18 @@ def _decode_tree(properties, prefix=CONFIG_PREFIX):
         if props: raise ValueError('Missing Config/__types__; refusing to ignore stored axis settings')
         return {}
     nodes = {}
+    pi = props.get((prefix + 'driver_class').lower()) == ['MercuryC862Controller']
     def scalar(path, kind):
         key = (prefix + path.lstrip('/')).lower()
         values = props.get(key, [])
         if len(values) != 1:
             raise ValueError(f'Missing or nonscalar Tango property: {prefix}{path.lstrip("/")}')
         value = values[0]
+        if pi and path in PI_TYPES:
+            value = value.strip()
+            if not value:
+                return None
+            kind = PI_TYPES[path]
         if kind == 'str': return value
         if kind == 'none':
             if not value: return None
@@ -73,9 +97,12 @@ def _decode_tree(properties, prefix=CONFIG_PREFIX):
         if kind == 'bool':
             if value.lower() not in ('true', 'false'): raise ValueError(f'{key}: expected true or false')
             return value.lower() == 'true'
-        if kind == 'int': return int(value)
+        if kind == 'int':
+            try: return int(value)
+            except ValueError as exc: raise ValueError(f'{key}: expected an integer') from exc
         if kind == 'float':
-            number = float(value)
+            try: number = float(value)
+            except ValueError as exc: raise ValueError(f'{key}: expected a finite number') from exc
             if not math.isfinite(number): raise ValueError(f'{key}: expected a finite number')
             return number
         raise ValueError(f'Unknown configuration type: {kind}')
@@ -118,8 +145,7 @@ RETIRED_PI_PROPERTIES = ('AddressOffset', 'MaxFollowingError', 'EnableLimits',
                          'LimitActiveHigh', 'InitializeOnAdd', 'ResetOnInit', 'DefineHomeOnInit')
 
 PARAMETER_FIELDS = {
-    'MercuryC862Controller': {'DP', 'DI', 'DD', 'DL', 'SV', 'SA', 'SM',
-                             'steps_per_unit', 'enable_limits', 'limit_active_high', 'address'},
+    'MercuryC862Controller': set(PI_FIELDS['parameters']),
     'SMCDZ15Controller': {'SpeedCode', 'StartSpeedCode', 'AccelerationCode', 'steps_per_unit'},
     'DCS210Controller': {'Offset'},
 }
@@ -142,9 +168,13 @@ def runtime_conversion(conversion):
 def runtime_profile(profile):
     driver = profile['driver_class']
     result = {'driver_class': driver}
-    parameters = runtime_parameters(profile.get('parameters', {}), driver)
     if driver == 'MercuryC862Controller':
-        parameters.setdefault('address', None)
+        result['input_units'] = profile.get('input_units', 'steps')
+        for section, fields in PI_FIELDS.items():
+            source = profile.get(section, {})
+            result[section] = {key: source.get(key) for key in fields}
+        return result
+    parameters = runtime_parameters(profile.get('parameters', {}), driver)
     if parameters: result['parameters'] = parameters
     if driver != 'DCS210Controller':
         result['input_units'] = profile.get('input_units', 'steps')
@@ -164,7 +194,7 @@ def runtime_record(record, models=None):
 
 
 REQUIRED_PROFILE_PARAMETERS = {
-    'MercuryC862Controller': ('address', 'DP', 'DI', 'DD', 'DL', 'SV', 'SA', 'SM', 'enable_limits', 'limit_active_high'),
+    'MercuryC862Controller': ('address',),
     'SMCDZ15Controller': ('SpeedCode', 'StartSpeedCode', 'AccelerationCode'),
     'DCS210Controller': ('Offset',),
 }
@@ -188,7 +218,7 @@ def profile_configuration_errors(record, models):
         parameters = profile.get('parameters', {})
         missing = ['Config/parameters/' + key for key in REQUIRED_PROFILE_PARAMETERS[driver]
                    if parameters.get(key) is None]
-        if driver != 'DCS210Controller' and profile.get('input_units') is None:
+        if driver != 'DCS210Controller' and not profile.get('input_units'):
             missing.append('Config/input_units')
         if missing:
             errors.append(f'axis {axis}: fill profile {model}: ' + ', '.join(missing))
@@ -204,11 +234,12 @@ def profile_configuration_errors(record, models):
                     if type(address) is not int or not 0 <= address <= 15:
                         raise ValueError('PI address must be an integer in 0..15')
                     addresses.append(address)
-                    for key in ('DP', 'DI', 'DD', 'DL', 'SV', 'SA', 'SM'):
+                    for key in PI_COMMANDS:
+                        if key not in values: continue
                         number = finite(values[key], key)
                         if not number.is_integer(): raise ValueError(key + ' must be an integer')
                     for key in ('enable_limits', 'limit_active_high'):
-                        if type(values[key]) is not bool: raise ValueError(key + ' must be true or false')
+                        if key in values and type(values[key]) is not bool: raise ValueError(key + ' must be true or false')
                 if len(addresses) != len(set(addresses)):
                     errors.append('PI profiles must specify distinct addresses for axes on the same port')
         except (ValueError, KeyError) as exc:
@@ -305,6 +336,8 @@ def resolve_axes(record, models, driver_name):
         if profile and profile['driver_class'] != driver_name:
             raise ValueError(f'Model {model} belongs to another driver')
         parameters = dict(profile.get('parameters', {}))
+        if driver_name == 'MercuryC862Controller':
+            parameters = {k: v for k, v in parameters.items() if v is not None}
         if any(isinstance(v, bool) for k, v in parameters.items()
                if k not in ('enable_limits', 'limit_active_high')):
             raise ValueError('Numeric axis parameters cannot be booleans')
@@ -380,6 +413,21 @@ def _sync_axis_bindings(database, device, driver, count):
     return record
 
 
+def selected_profiles(database, record):
+    """Read only the profiles referenced by this controller."""
+    models = {}
+    for binding in record.get('axes', {}).values():
+        model = binding.get('model')
+        if model and model not in models:
+            try:
+                profile = read_tree(database, MODEL_PREFIX + '/' + model)
+            except (ValueError, KeyError) as exc:
+                raise ValueError(f'{model}: {exc}') from exc
+            if profile:
+                models[model] = profile
+    return models
+
+
 def controller_config(instance, properties, controller_class, **kwargs):
     """Load axis bindings from the same Tango device as controller properties."""
     props = dict(properties)
@@ -404,12 +452,7 @@ def controller_config(instance, properties, controller_class, **kwargs):
         record = read_tree(database, device, device=True)
     if record and record.get('format_version') != 3:
         raise ValueError('Unsupported Tango configuration version')
-    models = {}
-    for binding in record.get('axes', {}).values():
-        model = binding.get('model')
-        if model and model not in models:
-            models[model] = read_tree(database, MODEL_PREFIX + '/' + model)
-            if not models[model]: raise ValueError(f'Model not found in Tango database: {model}')
+    models = selected_profiles(database, record)
     errors = profile_configuration_errors(record, models)
     if errors: raise ValueError('; '.join(errors))
     axes = resolve_axes(record, models, controller_class.__name__)
